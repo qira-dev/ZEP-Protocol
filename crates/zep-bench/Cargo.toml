@@ -1,0 +1,13 @@
+[package]
+name = "zep-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3 = "1.5"
+libc = "0.2"
+serde_json = "1"
+zep-core = { path = "../zep-core" }
+zep-sec = { path = "../zep-sec" }
+zep-shm = { path = "../zep-shm" }
+zep-wire = { path = "../zep-wire" }

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Lint, Test & Black-Box Resilience
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Workspace Unit & Integration Tests
+        run: cargo test --workspace --locked
+
+      - name: Build Release CLI (zep)
+        run: cargo build --release --locked -p zep-cli
+
+      - name: Run Live Cross-Process Security & Phase 4 Chaos Suite
+        run: cargo run --release --locked -p zep-bench -- --sec-only

@@ -1,0 +1,10 @@
+[package]
+name = "zep-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json = "1"
+zep-core = { path = "../zep-core" }
+zep-sec = { path = "../zep-sec" }
+zep-wire = { path = "../zep-wire" }

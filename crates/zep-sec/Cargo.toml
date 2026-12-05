@@ -1,0 +1,13 @@
+[package]
+name = "zep-sec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3 = "1.5"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zep-wire = { path = "../zep-wire" }
+zeroize = { version = "1.8", features = ["derive"] }

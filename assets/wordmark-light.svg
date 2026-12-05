@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 96" width="560" height="96" role="img" aria-label="ZEP Protocol">
+  <defs>
+    <linearGradient id="zepGradLight" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="55%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="16" width="64" height="64" rx="14" fill="#F8FAFC" stroke="url(#zepGradLight)" stroke-width="2.5"/>
+  <path d="M24 34 H56 L26 62 H56" fill="none" stroke="url(#zepGradLight)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="90" y="54" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="38" font-weight="800" letter-spacing="1.5" fill="#0F172A">ZEP <tspan fill="url(#zepGradLight)">PROTOCOL</tspan></text>
+  <text x="92" y="75" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="600" letter-spacing="1.8" fill="#475569">ZERO-COPY EXECUTION PROTOCOL · RUST</text>
+</svg>

@@ -1,0 +1,255 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use zep_wire::ErrorCode;
+
+const WAL_MAGIC: [u8; 4] = *b"ZWAL";
+const WAL_HEADER_LEN: u64 = 32; // magic(4) + cap_id(4) + idempotency_key(16) + status(4) + completed(4)
+
+#[derive(Debug, Clone)]
+pub struct JobMeta {
+    pub job_id: u64,
+    pub cap_id: u32,
+    pub idempotency_key: u128,
+    pub total_bytes: u64,
+    pub completed: bool,
+    pub exit_status: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeChunk {
+    pub job_id: u64,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub completed: bool,
+    pub exit_status: u32,
+    pub data: Vec<u8>,
+}
+
+/// Append-only disk-backed WAL for long-running background jobs with:
+/// - `idempotency_key` deduplication (prevents double-execution on retry)
+/// - `RESUME(job_id, byte_offset)` byte-exact stream reattachment across restarts/disconnects.
+#[derive(Debug)]
+pub struct JobWal {
+    dir: PathBuf,
+    next_job_id: u64,
+    jobs: HashMap<u64, JobMeta>,
+    idempotency_index: HashMap<u128, u64>,
+}
+
+impl JobWal {
+    /// Opens or creates a WAL directory and recovers all persisted job indices from disk.
+    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let mut jobs = HashMap::new();
+        let mut idempotency_index = HashMap::new();
+        let mut max_id = 0u64;
+
+        for entry in fs::read_dir(&dir)?.flatten() {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            let Some(rest) = name
+                .strip_prefix("job_")
+                .and_then(|s| s.strip_suffix(".wal"))
+            else {
+                continue;
+            };
+            let Ok(job_id) = rest.parse::<u64>() else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(mut f) = File::open(&path) else {
+                continue;
+            };
+            let Ok(meta_fs) = f.metadata() else {
+                continue;
+            };
+            if meta_fs.len() < WAL_HEADER_LEN {
+                continue;
+            }
+            let mut hdr = [0u8; WAL_HEADER_LEN as usize];
+            if f.read_exact(&mut hdr).is_err() || hdr[0..4] != WAL_MAGIC {
+                continue;
+            }
+            let cap_id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let mut key_bytes = [0u8; 16];
+            key_bytes.copy_from_slice(&hdr[8..24]);
+            let idempotency_key = u128::from_le_bytes(key_bytes);
+            let exit_status = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+            let completed = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) != 0;
+            let total_bytes = meta_fs.len() - WAL_HEADER_LEN;
+
+            max_id = max_id.max(job_id);
+            idempotency_index.insert(idempotency_key, job_id);
+            jobs.insert(
+                job_id,
+                JobMeta {
+                    job_id,
+                    cap_id,
+                    idempotency_key,
+                    total_bytes,
+                    completed,
+                    exit_status,
+                },
+            );
+        }
+
+        Ok(Self {
+            dir,
+            next_job_id: max_id + 1,
+            jobs,
+            idempotency_index,
+        })
+    }
+
+    fn job_path(&self, job_id: u64) -> PathBuf {
+        self.dir.join(format!("job_{job_id}.wal"))
+    }
+
+    /// Creates a new WAL job or returns `(existing_job_id, true)` if `idempotency_key`
+    /// was already submitted (guaranteeing at-most-once execution).
+    pub fn create_or_dedup(
+        &mut self,
+        idempotency_key: u128,
+        cap_id: u32,
+    ) -> io::Result<(u64, bool)> {
+        if let Some(&existing) = self.idempotency_index.get(&idempotency_key) {
+            return Ok((existing, true));
+        }
+
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+
+        let mut hdr = [0u8; WAL_HEADER_LEN as usize];
+        hdr[0..4].copy_from_slice(&WAL_MAGIC);
+        hdr[4..8].copy_from_slice(&cap_id.to_le_bytes());
+        hdr[8..24].copy_from_slice(&idempotency_key.to_le_bytes());
+        // exit_status = 0, completed = 0
+
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(self.job_path(job_id))?;
+        f.write_all(&hdr)?;
+        f.flush()?;
+
+        self.idempotency_index.insert(idempotency_key, job_id);
+        self.jobs.insert(
+            job_id,
+            JobMeta {
+                job_id,
+                cap_id,
+                idempotency_key,
+                total_bytes: 0,
+                completed: false,
+                exit_status: 0,
+            },
+        );
+        Ok((job_id, false))
+    }
+
+    /// Appends output bytes to the job's WAL file and returns the new total byte offset.
+    pub fn append_output(&mut self, job_id: u64, chunk: &[u8]) -> Result<u64, ErrorCode> {
+        let meta = self.jobs.get_mut(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(self.dir.join(format!("job_{job_id}.wal")))
+            .map_err(|_| ErrorCode::ExecFailed)?;
+        f.write_all(chunk).map_err(|_| ErrorCode::ExecFailed)?;
+        f.flush().map_err(|_| ErrorCode::ExecFailed)?;
+        meta.total_bytes += chunk.len() as u64;
+        Ok(meta.total_bytes)
+    }
+
+    /// Marks the job completed on disk and in memory.
+    pub fn mark_completed(&mut self, job_id: u64, exit_status: u32) -> Result<(), ErrorCode> {
+        let meta = self.jobs.get_mut(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(self.dir.join(format!("job_{job_id}.wal")))
+            .map_err(|_| ErrorCode::ExecFailed)?;
+        f.seek(SeekFrom::Start(24))
+            .map_err(|_| ErrorCode::ExecFailed)?;
+        f.write_all(&exit_status.to_le_bytes())
+            .map_err(|_| ErrorCode::ExecFailed)?;
+        f.write_all(&1u32.to_le_bytes())
+            .map_err(|_| ErrorCode::ExecFailed)?;
+        f.flush().map_err(|_| ErrorCode::ExecFailed)?;
+        meta.completed = true;
+        meta.exit_status = exit_status;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, job_id: u64) -> Option<&JobMeta> {
+        self.jobs.get(&job_id)
+    }
+
+    /// Reads output bytes starting from `byte_offset` for `RESUME(job_id, byte_offset)`.
+    pub fn read_from_offset(
+        &self,
+        job_id: u64,
+        byte_offset: u64,
+        max_bytes: usize,
+    ) -> Result<ResumeChunk, ErrorCode> {
+        let meta = self.jobs.get(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        let mut f = File::open(self.job_path(job_id)).map_err(|_| ErrorCode::JobNotFound)?;
+        let clamped_off = byte_offset.min(meta.total_bytes);
+        let avail = (meta.total_bytes - clamped_off) as usize;
+        let to_read = avail.min(max_bytes);
+        let mut data = vec![0u8; to_read];
+        if to_read > 0 {
+            f.seek(SeekFrom::Start(WAL_HEADER_LEN + clamped_off))
+                .map_err(|_| ErrorCode::ExecFailed)?;
+            f.read_exact(&mut data).map_err(|_| ErrorCode::ExecFailed)?;
+        }
+        Ok(ResumeChunk {
+            job_id,
+            offset: clamped_off,
+            next_offset: clamped_off + to_read as u64,
+            completed: meta.completed,
+            exit_status: meta.exit_status,
+            data,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_idempotency_dedup_and_disk_resume_after_reopen() {
+        let tmp = std::env::temp_dir().join(format!("zep_wal_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        {
+            let mut wal = JobWal::open(&tmp).unwrap();
+            let (id1, dup1) = wal.create_or_dedup(0xDEAD_BEEF, 2).unwrap();
+            assert!(!dup1);
+            let (id2, dup2) = wal.create_or_dedup(0xDEAD_BEEF, 2).unwrap();
+            assert!(dup2);
+            assert_eq!(id1, id2);
+
+            wal.append_output(id1, b"chunk-1:").unwrap();
+            wal.append_output(id1, b"chunk-2:").unwrap();
+            wal.append_output(id1, b"chunk-3").unwrap();
+            wal.mark_completed(id1, 0).unwrap();
+        }
+
+        // Simulate worker restart: reopen WAL from disk
+        let wal2 = JobWal::open(&tmp).unwrap();
+        // Client already received first 8 bytes ("chunk-1:") before crash, resumes at offset 8
+        let chunk = wal2.read_from_offset(1, 8, 1024).unwrap();
+        assert_eq!(chunk.data, b"chunk-2:chunk-3");
+        assert_eq!(chunk.next_offset, 23);
+        assert!(chunk.completed);
+        assert_eq!(chunk.exit_status, 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

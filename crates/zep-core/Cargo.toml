@@ -1,0 +1,8 @@
+[package]
+name = "zep-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zep-sec = { path = "../zep-sec" }
+zep-wire = { path = "../zep-wire" }

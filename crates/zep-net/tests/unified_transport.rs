@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::unix::net::UnixStream;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zep_core::{CapRegistry, DagRunner, SessionFsm};
 use zep_net::{
@@ -436,11 +435,9 @@ async fn unified_suite_passes_identically_over_shm_quic_and_wss() {
     let token = mint_test_token(&root_auth);
     let cert = generate_self_signed_localhost().unwrap();
 
-    // 1. zep+shm://
+    // 1. zep+shm:// (Linux memfd ring / macOS & Windows local IPC)
     {
-        let (s_sock, c_sock) = UnixStream::pair().unwrap();
-        let (srv_ch, _) = ShmChannel::accept_over_unix(&s_sock, 64 * 1024, 1).unwrap();
-        let cli_ch = ShmChannel::connect_over_unix(&c_sock, 1).unwrap();
+        let (srv_ch, cli_ch) = ShmChannel::pair(64 * 1024, 1).unwrap();
 
         let srv = tokio::spawn(serve_zep_session(
             ShmTransport::new(srv_ch),

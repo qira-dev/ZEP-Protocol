@@ -1,23 +1,21 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
-  <img alt="ZEP Protocol" src="assets/wordmark-light.svg" width="480">
-</picture>
+<img alt="ZEP Protocol" src="assets/logo.png" width="128">
+
+<h1>ZEP Protocol</h1>
 
 **Zero-Copy, Capability-Secured Binary Execution Protocol for AI Agents**
 
-*A pure-Rust binary protocol unifying sub-microsecond local Shared-Memory IPC (`zep+shm://`) and remote QUIC / TLS WebSocket (`zep+quic://`, `zep+wss://`) under one 32-byte wire frame—with `Noise_IK` E2EE, offline-attenuated `Ed25519` capabilities, `BLAKE3` anti-rug-pull schema pinning, `pidfd_open` crash recovery, and a lean 3-tool MCP/UTCP bridge.*
+*A cross-platform Rust protocol (**Linux · macOS · Windows**) unifying local IPC (`zep+shm://`) and remote QUIC / TLS WebSocket (`zep+quic://`, `zep+wss://`) under one 32-byte wire frame—with `Noise_IK` E2EE, offline-attenuated `Ed25519` capabilities, `BLAKE3` schema pinning, crash recovery, and a lean 3-tool MCP/UTCP bridge.*
 
 [![CI](https://github.com/qira-dev/ZEP-Protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/ZEP-Protocol/actions/workflows/ci.yml)
+[![Platforms](https://img.shields.io/badge/Platforms-Linux_%7C_macOS_%7C_Windows-0EA5E9.svg)](#cross-platform-transport-matrix-linux--macos--windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-8_Crates-orange.svg)](Cargo.toml)
-[![Transports](https://img.shields.io/badge/Transports-SHM_%7C_QUIC_%7C_WSS-0EA5E9.svg)](crates/zep-net)
 [![Crypto](https://img.shields.io/badge/Crypto-Noise__IK_%7C_Ed25519_%7C_BLAKE3-10B981.svg)](crates/zep-sec)
 [![MCP Bridge](https://img.shields.io/badge/Bridge-3--Tool_MCP_%7C_UTCP-8B5CF6.svg)](crates/zep-bridge)
 
-[**Why ZEP**](#why-zep) · [**Architecture**](#system-architecture) · [**32B Wire Frame**](#32-byte-aligned-binary-wire-frame) · [**Benchmarks**](#verified-performance-benchmarks) · [**Security & Chaos Proofs**](#security-resilience--transport-proofs) · [**Quickstart**](#quickstart) · [**CLI & MCP Bridge**](#zep-cli--mcp-client-integration) · [**Docs**](#documentation)
+[**Why ZEP**](#why-zep) · [**Architecture**](#system-architecture) · [**3-OS Matrix**](#cross-platform-transport-matrix-linux--macos--windows) · [**32B Wire Frame**](#32-byte-aligned-binary-wire-frame) · [**Benchmarks**](#verified-performance-benchmarks) · [**Security Proofs**](#security-resilience--transport-proofs) · [**Quickstart**](#quickstart) · [**Docs**](#documentation)
 
 </div>
 
@@ -85,6 +83,18 @@ flowchart LR
     CAP --> PIN["5. BLAKE3 Schema Pin\nBlocks Rug Pulls"]
     PIN --> EXEC["6. Executor / DagRunner\nWAL-Backed · Idempotent"]
 ```
+
+---
+
+## Cross-Platform Transport Matrix (Linux · macOS · Windows)
+
+All 8 crates (`zep-wire`, `zep-sec`, `zep-shm`, `zep-core`, `zep-net`, `zep-bridge`, `zep-cli`, `zep-bench`) build, lint (`-D warnings`), and pass CI tests natively across **Linux, macOS, and Windows**:
+
+| Operating System | Local IPC (`zep+shm://`) | Remote QUIC (`zep+quic://`) | Remote WSS (`zep+wss://`) | Core, Crypto & MCP Bridge |
+| :--- | :--- | :---: | :---: | :---: |
+| **Linux (`x86_64`)** | Sealed `memfd_create` ring + `SCM_RIGHTS` + `eventfd` + `pidfd_open` | `quinn` + TLS 1.3 | Binary WebSocket + TLS 1.3 | 100% Native Rust |
+| **macOS (`aarch64` / `x86_64`)** | Portable `TCP_NODELAY` local framing (zero `unsafe`) | `quinn` + TLS 1.3 | Binary WebSocket + TLS 1.3 | 100% Native Rust |
+| **Windows (`x86_64`)** | Portable `TCP_NODELAY` local framing (zero `unsafe`) | `quinn` + TLS 1.3 | Binary WebSocket + TLS 1.3 | 100% Native Rust |
 
 ---
 

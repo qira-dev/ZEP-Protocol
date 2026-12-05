@@ -92,14 +92,15 @@ fn inbound_mcp_bridge_progressive_discovery_dag_and_schema_pinning() {
         .unwrap()
         .contains("SchemaDrift"));
 
-    // 7. Sandbox escape (/etc/passwd) blocked
+    // 7. Sandbox escape (OS temp dir outside repo root) blocked on Linux, macOS & Windows
+    let outside_dir = std::env::temp_dir().to_string_lossy().into_owned();
     let exec_escape = bridge.handle_jsonrpc(&json!({
         "jsonrpc":"2.0","id":7,"method":"tools/call",
         "params":{
             "name":"zep_exec",
             "arguments":{
                 "steps":[
-                    {"cap_id": read_cap_id, "schema_blake3": read_pin, "arg": "/etc/passwd"}
+                    {"cap_id": read_cap_id, "schema_blake3": read_pin, "arg": outside_dir}
                 ]
             }
         }

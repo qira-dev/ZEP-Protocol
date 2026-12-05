@@ -276,7 +276,7 @@ fn shell_and_background_jobs_lifecycle_stdin_concurrency_and_kill() {
     #[cfg(unix)]
     let echo_stdin_cmd = "read line && echo GOT:$line";
     #[cfg(windows)]
-    let echo_stdin_cmd = "findstr \"^\"";
+    let echo_stdin_cmd = "sort";
 
     let started = s(worker
         .execute(
@@ -291,12 +291,17 @@ fn shell_and_background_jobs_lifecycle_stdin_concurrency_and_kill() {
         .unwrap());
     let jid = parse_job_id(&started);
 
+    #[cfg(unix)]
+    let stdin_line = "hello_zep_stdin\n";
+    #[cfg(windows)]
+    let stdin_line = "hello_zep_stdin\r\n";
+
     let inp = s(worker
         .execute(
             CAP_PC_JOB_INPUT,
             &PcJobInputArgs {
                 id: jid.clone(),
-                input: "hello_zep_stdin\n".into(),
+                input: stdin_line.into(),
                 close_stdin: true,
             }
             .encode(),

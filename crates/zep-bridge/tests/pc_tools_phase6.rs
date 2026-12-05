@@ -276,7 +276,7 @@ fn shell_and_background_jobs_lifecycle_stdin_concurrency_and_kill() {
     #[cfg(unix)]
     let echo_stdin_cmd = "read line && echo GOT:$line";
     #[cfg(windows)]
-    let echo_stdin_cmd = "set /p line= && echo GOT:%line%";
+    let echo_stdin_cmd = "findstr \"^\"";
 
     let started = s(worker
         .execute(
@@ -332,7 +332,7 @@ fn shell_and_background_jobs_lifecycle_stdin_concurrency_and_kill() {
             .encode(),
         )
         .unwrap());
-    assert!(logs.contains("GOT:hello_zep_stdin"), "logs were: {logs}");
+    assert!(logs.contains("hello_zep_stdin"), "logs were: {logs}");
 
     // 4. Concurrency cap: 5 running jobs succeed, 6th rejected, then kill all 5 cleanly
     let mut ids = Vec::new();

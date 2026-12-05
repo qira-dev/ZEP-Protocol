@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod extended_bench;
+#[cfg(target_os = "linux")]
 mod linux_bench;
 
 #[cfg(target_os = "linux")]

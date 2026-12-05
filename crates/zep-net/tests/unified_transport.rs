@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zep_core::{CapRegistry, DagRunner, SessionFsm};
 use zep_net::{
-    generate_self_signed_localhost, QuicServer, QuicTransport, ShmTransport, WsServer, WsTransport,
-    ZepTransport,
+    generate_self_signed_localhost, QuicClientEndpoint, QuicServer, QuicTransport, ShmTransport,
+    WsServer, WsTransport, ZepTransport,
 };
 use zep_sec::{AuthorityKeypair, CapabilityScope, CapabilityToken, NoiseHandshake, StaticKeypair};
 use zep_shm::ShmChannel;
@@ -488,4 +488,46 @@ async fn unified_suite_passes_identically_over_shm_quic_and_wss() {
         run_unified_client_suite(cli, server_kp.public_bytes(), &token).await;
         srv.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn quic_0rtt_reconnect_executes_full_zep_suite() {
+    let server_kp = StaticKeypair::generate();
+    let root_auth = AuthorityKeypair::generate();
+    let token = mint_test_token(&root_auth);
+    let cert = generate_self_signed_localhost().unwrap();
+
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let quic_srv = std::sync::Arc::new(QuicServer::bind(addr, &cert).unwrap());
+    let bound = quic_srv.local_addr().unwrap();
+
+    // Accept two sequential connections: first warms TLS 1.3 session ticket, second uses 0-RTT.
+    let srv_ref = std::sync::Arc::clone(&quic_srv);
+    let skp = server_kp.clone();
+    let rpub = root_auth.public_bytes();
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let conn = srv_ref.accept().await.unwrap();
+            serve_zep_session(conn, skp.clone(), rpub).await;
+        }
+    });
+
+    let client_ep = QuicClientEndpoint::new(&cert.cert_der).unwrap();
+
+    // Connection 1 (1-RTT): warms session ticket cache
+    let cli1 = client_ep.connect(bound, "localhost").await.unwrap();
+    run_unified_client_suite(cli1, server_kp.public_bytes(), &token).await;
+
+    // Brief yield so the async TLS 1.3 NewSessionTicket packet is stored by rustls
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    // Connection 2 (0-RTT reconnect): opens stream immediately with early data enabled
+    let (cli2, used_0rtt) = client_ep.connect_0rtt(bound, "localhost").await.unwrap();
+    assert!(
+        used_0rtt,
+        "expected QUIC 0-RTT reconnect after warming session ticket"
+    );
+    run_unified_client_suite(cli2, server_kp.public_bytes(), &token).await;
+
+    srv.await.unwrap();
 }

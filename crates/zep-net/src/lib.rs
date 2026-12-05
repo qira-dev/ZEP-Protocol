@@ -17,7 +17,7 @@ use std::io;
 use std::pin::Pin;
 use zep_wire::{ErrorCode, FrameHeader, Lane, Opcode};
 
-pub use quic::{QuicServer, QuicTransport};
+pub use quic::{QuicClientEndpoint, QuicServer, QuicTransport};
 pub use shm::ShmTransport;
 pub use tls::{
     build_client_tls_config, build_server_tls_config, generate_self_signed_localhost,

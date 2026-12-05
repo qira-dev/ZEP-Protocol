@@ -45,6 +45,7 @@ pub fn build_server_tls_config(
         .with_single_cert(certs, key)
         .map_err(|e| NetError::Transport(format!("server tls config: {e}")))?;
     cfg.alpn_protocols = alpn;
+    cfg.max_early_data_size = u32::MAX;
     Ok(Arc::new(cfg))
 }
 
@@ -62,5 +63,6 @@ pub fn build_client_tls_config(
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = alpn;
+    cfg.enable_early_data = true;
     Ok(Arc::new(cfg))
 }

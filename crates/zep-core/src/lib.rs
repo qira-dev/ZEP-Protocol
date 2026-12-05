@@ -203,6 +203,111 @@ mod tests {
     }
 
     #[test]
+    fn fsm_exhaustive_matrix_rejects_all_illegal_transitions() {
+        let all_ops = [
+            Opcode::Hello,
+            Opcode::Auth,
+            Opcode::CapIndex,
+            Opcode::CapSchema,
+            Opcode::Exec,
+            Opcode::ExecDag,
+            Opcode::Data,
+            Opcode::Result,
+            Opcode::Cancel,
+            Opcode::WindowUpdate,
+            Opcode::Heartbeat,
+            Opcode::Resume,
+            Opcode::Error,
+            Opcode::Close,
+        ];
+
+        // Init: only Hello (and Error -> Closed) allowed
+        for &op in &all_ops {
+            let mut fsm = SessionFsm::new(1);
+            let res = fsm.on_frame(op, 1);
+            match op {
+                Opcode::Hello => assert_eq!(res, Ok(SessionState::AuthWait)),
+                Opcode::Error => assert_eq!(res, Ok(SessionState::Closed)),
+                _ => {
+                    assert_eq!(res, Err(ErrorCode::InvalidState), "Init + {op:?}");
+                    assert_eq!(fsm.state(), SessionState::Closed);
+                }
+            }
+        }
+
+        // AuthWait: only Auth (and Error -> Closed) allowed
+        for &op in &all_ops {
+            let mut fsm = SessionFsm::new(1);
+            assert_eq!(fsm.on_frame(Opcode::Hello, 1), Ok(SessionState::AuthWait));
+            let res = fsm.on_frame(op, 2);
+            match op {
+                Opcode::Auth => assert_eq!(res, Ok(SessionState::Ready)),
+                Opcode::Error => assert_eq!(res, Ok(SessionState::Closed)),
+                _ => {
+                    assert_eq!(res, Err(ErrorCode::InvalidState), "AuthWait + {op:?}");
+                    assert_eq!(fsm.state(), SessionState::Closed);
+                }
+            }
+        }
+
+        // Ready: Hello and Auth illegal; Close -> Draining; Error -> Closed; operational -> Ready
+        for &op in &all_ops {
+            let mut fsm = SessionFsm::new(1);
+            assert_eq!(fsm.on_frame(Opcode::Hello, 1), Ok(SessionState::AuthWait));
+            assert_eq!(fsm.on_frame(Opcode::Auth, 2), Ok(SessionState::Ready));
+            let res = fsm.on_frame(op, 3);
+            match op {
+                Opcode::Hello | Opcode::Auth => {
+                    assert_eq!(res, Err(ErrorCode::InvalidState), "Ready + {op:?}");
+                    assert_eq!(fsm.state(), SessionState::Closed);
+                }
+                Opcode::Close => assert_eq!(res, Ok(SessionState::Draining)),
+                Opcode::Error => assert_eq!(res, Ok(SessionState::Closed)),
+                _ => assert_eq!(res, Ok(SessionState::Ready), "Ready + {op:?}"),
+            }
+        }
+
+        // Recovering: only Resume -> Ready (and Error -> Closed) allowed, and epoch increments
+        for &op in &all_ops {
+            let mut fsm = SessionFsm::new(1);
+            assert_eq!(fsm.on_frame(Opcode::Hello, 1), Ok(SessionState::AuthWait));
+            assert_eq!(fsm.on_frame(Opcode::Auth, 2), Ok(SessionState::Ready));
+            assert_eq!(fsm.on_peer_crash(), Ok(2));
+            assert_eq!(fsm.epoch(), 2);
+            let res = fsm.on_frame(op, 1); // seq resets cleanly on new ring epoch
+            match op {
+                Opcode::Resume => assert_eq!(res, Ok(SessionState::Ready)),
+                Opcode::Error => assert_eq!(res, Ok(SessionState::Closed)),
+                _ => {
+                    assert_eq!(res, Err(ErrorCode::InvalidState), "Recovering + {op:?}");
+                    assert_eq!(fsm.state(), SessionState::Closed);
+                }
+            }
+        }
+
+        // Draining: only Close / Error -> Closed allowed
+        for &op in &all_ops {
+            let mut fsm = SessionFsm::new(1);
+            assert_eq!(fsm.on_frame(Opcode::Hello, 1), Ok(SessionState::AuthWait));
+            assert_eq!(fsm.on_frame(Opcode::Auth, 2), Ok(SessionState::Ready));
+            assert_eq!(fsm.on_frame(Opcode::Close, 3), Ok(SessionState::Draining));
+            let res = fsm.on_frame(op, 4);
+            match op {
+                Opcode::Close | Opcode::Error => assert_eq!(res, Ok(SessionState::Closed)),
+                _ => {
+                    assert_eq!(res, Err(ErrorCode::InvalidState), "Draining + {op:?}");
+                    assert_eq!(fsm.state(), SessionState::Closed);
+                }
+            }
+        }
+
+        // on_peer_crash from Init or Closed fails cleanly
+        let mut init_fsm = SessionFsm::new(1);
+        assert_eq!(init_fsm.on_peer_crash(), Err(ErrorCode::InvalidState));
+        assert_eq!(init_fsm.state(), SessionState::Closed);
+    }
+
+    #[test]
     fn blake3_schema_pin_catches_rug_pull() {
         let mut reg = CapRegistry::new();
         let original = reg.register(1, "pc_read", "fs,read", br#"{"path":"string"}"#.to_vec());

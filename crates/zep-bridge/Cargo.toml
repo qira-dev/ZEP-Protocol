@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+regex = "1"
+rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck", "unaligned"] }
 serde_json = "1"
 zep-core = { path = "../zep-core" }
 zep-sec = { path = "../zep-sec" }

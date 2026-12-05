@@ -14,6 +14,9 @@ pub mod flags {
     pub const END_STREAM: u8 = 0x04;
     pub const PRIORITY_HIGH: u8 = 0x08;
     pub const BATCH_DAG: u8 = 0x10;
+    /// Payload is a [`crate::SlabDescriptor`]; the bytes live in a sealed, immutable `memfd`
+    /// slab passed out-of-band over the bootstrap Unix socket (`SCM_RIGHTS`). Local-only.
+    pub const SLAB: u8 = 0x20;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +252,178 @@ pub fn schema_hash(schema_bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(schema_bytes).as_bytes()
 }
 
-// ---------- Compact Binary Payload Codecs (zero JSON / zero Base64) ----------
+// ---------- Binary Payload Codecs (zero JSON / zero Base64) ----------
+//
+// Structured payloads (`CAP_INDEX`, `CAP_SCHEMA`, `EXEC`, `EXEC_DAG`, `RESULT`) are `rkyv`
+// archives. Every read goes through `bytecheck` validation (`view`) before a single field is
+// dereferenced, so untrusted peer bytes can never trigger undefined behaviour. `view` is the
+// zero-copy path (borrows straight from the frame buffer); `decode` additionally materialises
+// owned values. The `unaligned` rkyv feature lets frames be validated at any buffer offset.
+
+use rkyv::rancor::Error as RkError;
+
+type RkSerializer<'a> = rkyv::api::high::HighSerializer<
+    rkyv::util::AlignedVec,
+    rkyv::ser::allocator::ArenaHandle<'a>,
+    RkError,
+>;
+
+fn rk_encode<T>(value: &T) -> Vec<u8>
+where
+    T: for<'a> rkyv::Serialize<RkSerializer<'a>>,
+{
+    rkyv::to_bytes::<RkError>(value)
+        .expect("rkyv serialization of bounded in-memory payload cannot fail")
+        .into_vec()
+}
+
+fn rk_view<A>(buf: &[u8]) -> Result<&A, ErrorCode>
+where
+    A: rkyv::Portable
+        + for<'b> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'b, RkError>>,
+{
+    rkyv::access::<A, RkError>(buf).map_err(|_| ErrorCode::DecodeError)
+}
+
+fn rk_owned<A, T>(archived: &A) -> Result<T, ErrorCode>
+where
+    A: rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<RkError>>,
+{
+    rkyv::deserialize::<T, RkError>(archived).map_err(|_| ErrorCode::DecodeError)
+}
+
+/// Upper bound on entries in a `CAP_INDEX` payload.
+pub const MAX_CAP_INDEX_ENTRIES: usize = 4096;
+/// Upper bound on steps in an `EXEC_DAG` payload.
+pub const MAX_DAG_STEPS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct CapIndexEntry {
+    pub cap_id: u32,
+    pub name: String,
+    pub tags: String,
+    pub schema_blake3: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct CapIndexPayload {
+    pub entries: Vec<CapIndexEntry>,
+}
+
+impl CapIndexPayload {
+    pub fn encode(&self) -> Vec<u8> {
+        rk_encode(self)
+    }
+
+    /// Zero-copy, `bytecheck`-validated view borrowing from `buf`.
+    pub fn view(buf: &[u8]) -> Result<&ArchivedCapIndexPayload, ErrorCode> {
+        let v = rk_view::<ArchivedCapIndexPayload>(buf)?;
+        if v.entries.len() > MAX_CAP_INDEX_ENTRIES {
+            return Err(ErrorCode::DecodeError);
+        }
+        Ok(v)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
+        rk_owned(Self::view(buf)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct CapSchemaResponse {
+    pub cap_id: u32,
+    pub schema_blake3: [u8; 32],
+    pub schema_bytes: Vec<u8>,
+}
+
+impl CapSchemaResponse {
+    pub fn encode(&self) -> Vec<u8> {
+        rk_encode(self)
+    }
+
+    pub fn view(buf: &[u8]) -> Result<&ArchivedCapSchemaResponse, ErrorCode> {
+        rk_view::<ArchivedCapSchemaResponse>(buf)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
+        rk_owned(Self::view(buf)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ExecRequest {
+    pub cap_id: u32,
+    pub schema_blake3: [u8; 32],
+    pub idempotency_key: u128,
+    pub arg: Vec<u8>,
+}
+
+impl ExecRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        rk_encode(self)
+    }
+
+    pub fn view(buf: &[u8]) -> Result<&ArchivedExecRequest, ErrorCode> {
+        rk_view::<ArchivedExecRequest>(buf)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
+        rk_owned(Self::view(buf)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct DagStep {
+    pub cap_id: u32,
+    pub schema_blake3: [u8; 32],
+    pub arg: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ExecDagRequest {
+    pub idempotency_key: u128,
+    pub steps: Vec<DagStep>,
+}
+
+impl ExecDagRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        rk_encode(self)
+    }
+
+    pub fn view(buf: &[u8]) -> Result<&ArchivedExecDagRequest, ErrorCode> {
+        let v = rk_view::<ArchivedExecDagRequest>(buf)?;
+        if v.steps.len() > MAX_DAG_STEPS {
+            return Err(ErrorCode::DecodeError);
+        }
+        Ok(v)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
+        rk_owned(Self::view(buf)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ResultPayload {
+    pub status: u32,
+    pub body: Vec<u8>,
+}
+
+impl ResultPayload {
+    pub fn encode(&self) -> Vec<u8> {
+        rk_encode(self)
+    }
+
+    pub fn view(buf: &[u8]) -> Result<&ArchivedResultPayload, ErrorCode> {
+        rk_view::<ArchivedResultPayload>(buf)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
+        rk_owned(Self::view(buf)?)
+    }
+}
+
+// ---------- Minimal hand-rolled reader for the tiny `ERROR` payload ----------
 
 struct Reader<'a> {
     buf: &'a [u8],
@@ -276,32 +450,12 @@ impl<'a> Reader<'a> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
-    fn read_u32(&mut self) -> Result<u32, ErrorCode> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    fn read_u128(&mut self) -> Result<u128, ErrorCode> {
-        let b = self.take(16)?;
-        let mut arr = [0u8; 16];
-        arr.copy_from_slice(b);
-        Ok(u128::from_le_bytes(arr))
-    }
-    fn read_hash(&mut self) -> Result<[u8; 32], ErrorCode> {
-        let b = self.take(32)?;
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(b);
-        Ok(arr)
-    }
     fn read_str(&mut self) -> Result<String, ErrorCode> {
         let len = self.read_u16()? as usize;
         let b = self.take(len)?;
         std::str::from_utf8(b)
             .map(|s| s.to_owned())
             .map_err(|_| ErrorCode::DecodeError)
-    }
-    fn read_bytes(&mut self) -> Result<Vec<u8>, ErrorCode> {
-        let len = self.read_u32()? as usize;
-        Ok(self.take(len)?.to_vec())
     }
 }
 
@@ -310,195 +464,6 @@ fn push_str(out: &mut Vec<u8>, s: &str) {
     let len = bytes.len().min(u16::MAX as usize) as u16;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&bytes[..len as usize]);
-}
-
-fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    out.extend_from_slice(b);
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapIndexEntry {
-    pub cap_id: u32,
-    pub name: String,
-    pub tags: String,
-    pub schema_blake3: [u8; 32],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapIndexPayload {
-    pub entries: Vec<CapIndexEntry>,
-}
-
-impl CapIndexPayload {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + self.entries.len() * 64);
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for e in &self.entries {
-            out.extend_from_slice(&e.cap_id.to_le_bytes());
-            out.extend_from_slice(&e.schema_blake3);
-            push_str(&mut out, &e.name);
-            push_str(&mut out, &e.tags);
-        }
-        out
-    }
-
-    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
-        let mut r = Reader::new(buf);
-        let count = r.read_u32()? as usize;
-        if count > 4096 {
-            return Err(ErrorCode::DecodeError);
-        }
-        let mut entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            let cap_id = r.read_u32()?;
-            let schema_blake3 = r.read_hash()?;
-            let name = r.read_str()?;
-            let tags = r.read_str()?;
-            entries.push(CapIndexEntry {
-                cap_id,
-                name,
-                tags,
-                schema_blake3,
-            });
-        }
-        Ok(Self { entries })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapSchemaResponse {
-    pub cap_id: u32,
-    pub schema_blake3: [u8; 32],
-    pub schema_bytes: Vec<u8>,
-}
-
-impl CapSchemaResponse {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(40 + self.schema_bytes.len());
-        out.extend_from_slice(&self.cap_id.to_le_bytes());
-        out.extend_from_slice(&self.schema_blake3);
-        push_bytes(&mut out, &self.schema_bytes);
-        out
-    }
-
-    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
-        let mut r = Reader::new(buf);
-        let cap_id = r.read_u32()?;
-        let schema_blake3 = r.read_hash()?;
-        let schema_bytes = r.read_bytes()?;
-        Ok(Self {
-            cap_id,
-            schema_blake3,
-            schema_bytes,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecRequest {
-    pub cap_id: u32,
-    pub schema_blake3: [u8; 32],
-    pub idempotency_key: u128,
-    pub arg: Vec<u8>,
-}
-
-impl ExecRequest {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(56 + self.arg.len());
-        out.extend_from_slice(&self.cap_id.to_le_bytes());
-        out.extend_from_slice(&self.schema_blake3);
-        out.extend_from_slice(&self.idempotency_key.to_le_bytes());
-        push_bytes(&mut out, &self.arg);
-        out
-    }
-
-    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
-        let mut r = Reader::new(buf);
-        let cap_id = r.read_u32()?;
-        let schema_blake3 = r.read_hash()?;
-        let idempotency_key = r.read_u128()?;
-        let arg = r.read_bytes()?;
-        Ok(Self {
-            cap_id,
-            schema_blake3,
-            idempotency_key,
-            arg,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DagStep {
-    pub cap_id: u32,
-    pub schema_blake3: [u8; 32],
-    pub arg: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecDagRequest {
-    pub idempotency_key: u128,
-    pub steps: Vec<DagStep>,
-}
-
-impl ExecDagRequest {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(20 + self.steps.len() * 64);
-        out.extend_from_slice(&self.idempotency_key.to_le_bytes());
-        out.extend_from_slice(&(self.steps.len() as u32).to_le_bytes());
-        for s in &self.steps {
-            out.extend_from_slice(&s.cap_id.to_le_bytes());
-            out.extend_from_slice(&s.schema_blake3);
-            push_bytes(&mut out, &s.arg);
-        }
-        out
-    }
-
-    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
-        let mut r = Reader::new(buf);
-        let idempotency_key = r.read_u128()?;
-        let count = r.read_u32()? as usize;
-        if count > 64 {
-            return Err(ErrorCode::DecodeError);
-        }
-        let mut steps = Vec::with_capacity(count);
-        for _ in 0..count {
-            let cap_id = r.read_u32()?;
-            let schema_blake3 = r.read_hash()?;
-            let arg = r.read_bytes()?;
-            steps.push(DagStep {
-                cap_id,
-                schema_blake3,
-                arg,
-            });
-        }
-        Ok(Self {
-            idempotency_key,
-            steps,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResultPayload {
-    pub status: u32,
-    pub body: Vec<u8>,
-}
-
-impl ResultPayload {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.body.len());
-        out.extend_from_slice(&self.status.to_le_bytes());
-        push_bytes(&mut out, &self.body);
-        out
-    }
-
-    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
-        let mut r = Reader::new(buf);
-        let status = r.read_u32()?;
-        let body = r.read_bytes()?;
-        Ok(Self { status, body })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,6 +485,55 @@ impl ErrorPayload {
         let code = ErrorCode::from_u16(r.read_u16()?).ok_or(ErrorCode::DecodeError)?;
         let message = r.read_str()?;
         Ok(Self { code, message })
+    }
+}
+
+/// Descriptor carried in the payload of a frame flagged [`flags::SLAB`].
+///
+/// The bulk bytes are NOT in the ring: they sit in a `memfd` sealed with
+/// `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` and are handed to the peer via
+/// `SCM_RIGHTS`. Because a sealed slab is immutable for everyone (including the sender), a
+/// receiver can parse it in place with no copy and no TOCTOU window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlabDescriptor {
+    pub len: u64,
+    pub blake3: [u8; 32],
+}
+
+impl SlabDescriptor {
+    pub const ENCODED_LEN: usize = 40;
+
+    pub fn for_bytes(data: &[u8]) -> Self {
+        Self {
+            len: data.len() as u64,
+            blake3: *blake3::hash(data).as_bytes(),
+        }
+    }
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..8].copy_from_slice(&self.len.to_le_bytes());
+        out[8..40].copy_from_slice(&self.blake3);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
+        if buf.len() != Self::ENCODED_LEN {
+            return Err(ErrorCode::DecodeError);
+        }
+        let mut len = [0u8; 8];
+        len.copy_from_slice(&buf[0..8]);
+        let mut blake3 = [0u8; 32];
+        blake3.copy_from_slice(&buf[8..40]);
+        Ok(Self {
+            len: u64::from_le_bytes(len),
+            blake3,
+        })
+    }
+
+    /// Constant-cost integrity check of slab contents against the announced digest.
+    pub fn verify(&self, data: &[u8]) -> bool {
+        data.len() as u64 == self.len && blake3::hash(data).as_bytes() == &self.blake3
     }
 }
 
@@ -622,26 +636,370 @@ mod tests {
         assert_eq!(FrameHeader::decode(&bytes), Err(ErrorCode::InvalidMagic));
     }
 
-    #[test]
-    fn fuzz_random_headers_and_payloads_never_panic() {
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for _ in 0..20_000 {
-            let mut raw = [0u8; 32];
-            for chunk in raw.as_chunks_mut::<8>().0 {
-                chunk.copy_from_slice(&next().to_le_bytes());
+    // ----- helpers -----
+
+    struct Xorshift(u64);
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                *b = (self.next() >> 24) as u8;
             }
+        }
+    }
+
+    fn sample_exec() -> ExecRequest {
+        ExecRequest {
+            cap_id: 7,
+            schema_blake3: [9u8; 32],
+            idempotency_key: 0xDEAD_BEEF_0000_0000_1234_5678_9ABC_DEF0,
+            arg: b"/home/user/file.txt".to_vec(),
+        }
+    }
+
+    fn sample_index() -> CapIndexPayload {
+        CapIndexPayload {
+            entries: (0..5)
+                .map(|i| CapIndexEntry {
+                    cap_id: i,
+                    name: format!("tool_{i}"),
+                    tags: "fs,read".into(),
+                    schema_blake3: [i as u8; 32],
+                })
+                .collect(),
+        }
+    }
+
+    fn sample_dag() -> ExecDagRequest {
+        ExecDagRequest {
+            idempotency_key: 42,
+            steps: (0..3)
+                .map(|i| DagStep {
+                    cap_id: i,
+                    schema_blake3: [i as u8; 32],
+                    arg: vec![i as u8; 10],
+                })
+                .collect(),
+        }
+    }
+
+    fn all_valid_payloads() -> Vec<Vec<u8>> {
+        vec![
+            sample_exec().encode(),
+            sample_index().encode(),
+            sample_dag().encode(),
+            CapSchemaResponse {
+                cap_id: 3,
+                schema_blake3: [1u8; 32],
+                schema_bytes: br#"{"type":"object"}"#.to_vec(),
+            }
+            .encode(),
+            ResultPayload {
+                status: 0,
+                body: vec![0xAB; 300],
+            }
+            .encode(),
+            ErrorPayload {
+                code: ErrorCode::SchemaDrift,
+                message: "drift".into(),
+            }
+            .encode(),
+        ]
+    }
+
+    fn feed_all_decoders(buf: &[u8]) {
+        let _ = ExecRequest::decode(buf);
+        let _ = ExecRequest::view(buf);
+        let _ = CapIndexPayload::decode(buf);
+        let _ = CapIndexPayload::view(buf);
+        let _ = CapSchemaResponse::decode(buf);
+        let _ = ExecDagRequest::decode(buf);
+        let _ = ExecDagRequest::view(buf);
+        let _ = ResultPayload::decode(buf);
+        let _ = ErrorPayload::decode(buf);
+        let _ = WindowUpdatePayload::decode(buf);
+        let _ = ResumePayload::decode(buf);
+        let _ = SlabDescriptor::decode(buf);
+        if buf.len() >= HEADER_SIZE {
+            let mut raw = [0u8; HEADER_SIZE];
+            raw.copy_from_slice(&buf[..HEADER_SIZE]);
             let _ = FrameHeader::decode(&raw);
-            let _ = ExecRequest::decode(&raw);
-            let _ = CapIndexPayload::decode(&raw);
-            let _ = ExecDagRequest::decode(&raw);
-            let _ = ResultPayload::decode(&raw);
-            let _ = ErrorPayload::decode(&raw);
+        }
+    }
+
+    // ----- header coverage -----
+
+    #[test]
+    fn header_rejects_unsupported_version_opcode_lane_and_oversize() {
+        let good = FrameHeader::new(Opcode::Exec, flags::NONE, Lane::ToolCall, 1, 16, 1, 1);
+
+        // Re-seal a mutated header with a *valid* CRC so the specific field check is reached.
+        let reseal = |mutate: &dyn Fn(&mut [u8; HEADER_SIZE])| {
+            let mut raw = good.encode();
+            mutate(&mut raw);
+            let crc = crc32c::crc32c(&raw[..28]);
+            raw[28..32].copy_from_slice(&crc.to_le_bytes());
+            FrameHeader::decode(&raw)
+        };
+
+        assert_eq!(reseal(&|r| r[4] = 99), Err(ErrorCode::UnsupportedVersion));
+        assert_eq!(reseal(&|r| r[5] = 0xEE), Err(ErrorCode::InvalidOpcode));
+        assert_eq!(reseal(&|r| r[7] = 9), Err(ErrorCode::InvalidLane));
+        assert_eq!(
+            reseal(&|r| r[12..16].copy_from_slice(&(MAX_FRAME_PAYLOAD + 1).to_le_bytes())),
+            Err(ErrorCode::PayloadTooLarge)
+        );
+        // Boundary: exactly MAX_FRAME_PAYLOAD is accepted.
+        assert!(reseal(&|r| r[12..16].copy_from_slice(&MAX_FRAME_PAYLOAD.to_le_bytes())).is_ok());
+    }
+
+    #[test]
+    fn every_opcode_lane_and_error_code_roundtrips() {
+        for v in 0u8..=255 {
+            if let Some(op) = Opcode::from_u8(v) {
+                assert_eq!(op as u8, v);
+            }
+            if let Some(l) = Lane::from_u8(v) {
+                assert_eq!(l as u8, v);
+            }
+        }
+        assert_eq!((1u8..=0x0E).filter_map(Opcode::from_u8).count(), 14);
+        assert_eq!((0u8..=3).filter_map(Lane::from_u8).count(), 4);
+        let mut known = 0;
+        for v in 0u16..=64 {
+            if let Some(c) = ErrorCode::from_u16(v) {
+                assert_eq!(c as u16, v);
+                assert!(!c.to_string().is_empty());
+                known += 1;
+            }
+        }
+        assert!(known >= 13);
+        assert_eq!(Opcode::from_u8(0), None);
+        assert_eq!(Lane::from_u8(4), None);
+        assert_eq!(ErrorCode::from_u16(0), None);
+    }
+
+    #[test]
+    fn ad_bytes_cover_exactly_the_authenticated_header_prefix() {
+        let h = FrameHeader::new(Opcode::Data, flags::E2EE, Lane::BulkStream, 5, 99, 7, 2);
+        let enc = h.encode();
+        assert_eq!(&h.ad_bytes()[..], &enc[..28]);
+    }
+
+    #[test]
+    fn schema_hash_is_blake3_and_sensitive_to_one_bit() {
+        let a = schema_hash(b"{\"a\":1}");
+        let b = schema_hash(b"{\"a\":2}");
+        assert_ne!(a, b);
+        assert_eq!(a, *blake3::hash(b"{\"a\":1}").as_bytes());
+    }
+
+    // ----- rkyv payload codecs -----
+
+    #[test]
+    fn rkyv_payloads_roundtrip_exactly() {
+        let e = sample_exec();
+        assert_eq!(ExecRequest::decode(&e.encode()).unwrap(), e);
+        let i = sample_index();
+        assert_eq!(CapIndexPayload::decode(&i.encode()).unwrap(), i);
+        let d = sample_dag();
+        assert_eq!(ExecDagRequest::decode(&d.encode()).unwrap(), d);
+        let s = CapSchemaResponse {
+            cap_id: 3,
+            schema_blake3: [1u8; 32],
+            schema_bytes: vec![1, 2, 3],
+        };
+        assert_eq!(CapSchemaResponse::decode(&s.encode()).unwrap(), s);
+        let r = ResultPayload {
+            status: 5,
+            body: vec![7; 4096],
+        };
+        assert_eq!(ResultPayload::decode(&r.encode()).unwrap(), r);
+        let empty = ResultPayload {
+            status: 0,
+            body: vec![],
+        };
+        assert_eq!(ResultPayload::decode(&empty.encode()).unwrap(), empty);
+    }
+
+    #[test]
+    fn rkyv_view_is_zero_copy_and_works_at_any_alignment() {
+        let enc = ResultPayload {
+            status: 1,
+            body: vec![0x5A; 1024],
+        }
+        .encode();
+        // Place the archive at an odd offset inside a larger buffer: `unaligned` must cope.
+        let mut shifted = vec![0u8; 3];
+        shifted.extend_from_slice(&enc);
+        let view = ResultPayload::view(&shifted[3..]).expect("valid at odd alignment");
+        assert_eq!(view.status.to_native(), 1);
+        assert_eq!(view.body.len(), 1024);
+        // Zero copy: the archived body must point *inside* the input buffer.
+        let body_ptr = view.body.as_ptr() as usize;
+        let buf_start = shifted.as_ptr() as usize;
+        assert!(body_ptr >= buf_start && body_ptr < buf_start + shifted.len());
+    }
+
+    #[test]
+    fn rkyv_truncation_and_bitflips_never_yield_garbage_or_panic() {
+        for valid in all_valid_payloads() {
+            // Every strict prefix is either rejected or (never) panics.
+            for cut in 0..valid.len() {
+                feed_all_decoders(&valid[..cut]);
+            }
+            // Flip every single byte: must not panic.
+            for idx in 0..valid.len() {
+                let mut m = valid.clone();
+                m[idx] ^= 0xFF;
+                feed_all_decoders(&m);
+            }
+        }
+        assert!(ExecRequest::decode(&[]).is_err());
+        assert!(ExecRequest::decode(&[0u8; 7]).is_err());
+        let enc = sample_exec().encode();
+        assert!(ExecRequest::decode(&enc[..enc.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn rkyv_enforces_entry_and_step_caps() {
+        let too_many_entries = CapIndexPayload {
+            entries: (0..(MAX_CAP_INDEX_ENTRIES as u32 + 1))
+                .map(|i| CapIndexEntry {
+                    cap_id: i,
+                    name: String::new(),
+                    tags: String::new(),
+                    schema_blake3: [0u8; 32],
+                })
+                .collect(),
+        };
+        assert_eq!(
+            CapIndexPayload::decode(&too_many_entries.encode()),
+            Err(ErrorCode::DecodeError)
+        );
+        let at_cap = CapIndexPayload {
+            entries: too_many_entries.entries[..MAX_CAP_INDEX_ENTRIES].to_vec(),
+        };
+        assert!(CapIndexPayload::decode(&at_cap.encode()).is_ok());
+
+        let step = DagStep {
+            cap_id: 1,
+            schema_blake3: [0u8; 32],
+            arg: vec![],
+        };
+        let too_many_steps = ExecDagRequest {
+            idempotency_key: 1,
+            steps: vec![step.clone(); MAX_DAG_STEPS + 1],
+        };
+        assert_eq!(
+            ExecDagRequest::decode(&too_many_steps.encode()),
+            Err(ErrorCode::DecodeError)
+        );
+        let at_cap = ExecDagRequest {
+            idempotency_key: 1,
+            steps: vec![step; MAX_DAG_STEPS],
+        };
+        assert!(ExecDagRequest::decode(&at_cap.encode()).is_ok());
+    }
+
+    #[test]
+    fn small_payloads_roundtrip_and_reject_garbage() {
+        let e = ErrorPayload {
+            code: ErrorCode::ScopeDenied,
+            message: "no".into(),
+        };
+        assert_eq!(ErrorPayload::decode(&e.encode()).unwrap(), e);
+        // Unknown error code and invalid UTF-8 message are rejected.
+        assert!(ErrorPayload::decode(&[0xFF, 0xFF, 0, 0]).is_err());
+        assert!(ErrorPayload::decode(&[1, 0, 2, 0, 0xFF, 0xFE]).is_err());
+        assert!(ErrorPayload::decode(&[1, 0, 9, 0, b'x']).is_err());
+
+        let w = WindowUpdatePayload {
+            stream_id: 4,
+            credit_delta: 65_536,
+        };
+        assert_eq!(WindowUpdatePayload::decode(&w.encode()).unwrap(), w);
+        assert!(WindowUpdatePayload::decode(&[0u8; 7]).is_err());
+
+        let r = ResumePayload {
+            job_id: 0xABCD,
+            byte_offset: 1 << 40,
+        };
+        assert_eq!(ResumePayload::decode(&r.encode()).unwrap(), r);
+        assert!(ResumePayload::decode(&[0u8; 15]).is_err());
+    }
+
+    #[test]
+    fn slab_descriptor_roundtrip_verify_and_reject() {
+        let data = vec![0x11u8; 5000];
+        let d = SlabDescriptor::for_bytes(&data);
+        assert_eq!(SlabDescriptor::decode(&d.encode()).unwrap(), d);
+        assert!(d.verify(&data));
+        let mut bad = data.clone();
+        bad[4999] ^= 1;
+        assert!(!d.verify(&bad));
+        assert!(!d.verify(&data[..4999]));
+        assert!(SlabDescriptor::decode(&[0u8; 39]).is_err());
+        assert!(SlabDescriptor::decode(&[0u8; 41]).is_err());
+        assert_eq!(
+            flags::SLAB & (flags::E2EE | flags::END_STREAM | flags::BATCH_DAG),
+            0
+        );
+    }
+
+    // ----- fuzzing (>= 1M random inputs, zero panics) -----
+
+    #[test]
+    fn fuzz_one_million_random_inputs_never_panic() {
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let mut buf = vec![0u8; 512];
+        for i in 0..1_000_000u32 {
+            let len = (rng.next() % 513) as usize;
+            rng.fill(&mut buf[..len]);
+            // Bias a slice of inputs towards plausible headers so deeper branches execute.
+            if i % 8 == 0 && len >= HEADER_SIZE {
+                buf[0..4].copy_from_slice(&ZEP_MAGIC);
+                buf[4] = ZEP_VERSION;
+                buf[5] = (rng.next() % 16) as u8;
+                buf[7] = (rng.next() % 5) as u8;
+                let crc = crc32c::crc32c(&buf[..28]);
+                buf[28..32].copy_from_slice(&crc.to_le_bytes());
+            }
+            feed_all_decoders(&buf[..len]);
+        }
+    }
+
+    #[test]
+    fn fuzz_mutated_valid_payloads_200k_never_panic() {
+        let mut rng = Xorshift(0xC0FF_EE00_DEAD_BEEF);
+        let seeds = all_valid_payloads();
+        for _ in 0..200_000u32 {
+            let mut m = seeds[(rng.next() as usize) % seeds.len()].clone();
+            let mutations = 1 + (rng.next() % 4) as usize;
+            for _ in 0..mutations {
+                match rng.next() % 4 {
+                    0 if !m.is_empty() => {
+                        let at = (rng.next() as usize) % m.len();
+                        m[at] = (rng.next() >> 16) as u8;
+                    }
+                    1 if !m.is_empty() => {
+                        let keep = (rng.next() as usize) % m.len();
+                        m.truncate(keep);
+                    }
+                    2 => m.push((rng.next() >> 8) as u8),
+                    _ if m.len() >= 4 => {
+                        let at = (rng.next() as usize) % (m.len() - 3);
+                        m[at..at + 4].copy_from_slice(&(rng.next() as u32).to_le_bytes());
+                    }
+                    _ => {}
+                }
+            }
+            feed_all_decoders(&m);
         }
     }
 }

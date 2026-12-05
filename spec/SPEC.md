@@ -1,6 +1,6 @@
-# ZEP — Zero-copy Execution Protocol Specification (v2.1.0)
+# ZEP — Zero-copy Execution Protocol Specification (v3.1.0)
 
-**Status:** Draft Standard (`v2.1.0`)  
+**Status:** Release Standard (`v3.1.0`)  
 **Wire Version:** `0x01`  
 **Transport Independence:** Normative over any ordered, message- or byte-stream transport (`zep+quic://`, `zep+wss://`, `zep+shm://`, or custom bindings).
 
@@ -71,7 +71,8 @@ All multi-byte integer fields are encoded in **little-endian** byte order. Every
 
 ### 2.2 Flags & Priority Lanes
 
-- **Flags:** `0x01 = E2EE`, `0x02 = COMPRESSED_ZSTD`, `0x04 = END_STREAM`, `0x08 = PRIORITY_HIGH`, `0x10 = BATCH_DAG`.
+- **Flags:** `0x01 = E2EE`, `0x02 = COMPRESSED_ZSTD`, `0x04 = END_STREAM`, `0x08 = PRIORITY_HIGH`, `0x10 = BATCH_DAG`, `0x20 = SLAB` (local-only immutable `F_SEAL_WRITE` `memfd` slab descriptor passed via `SCM_RIGHTS`).
+- **Structured Payloads:** `CAP_INDEX`, `CAP_SCHEMA`, `EXEC`, `EXEC_DAG`, and `RESULT` use `rkyv` archived binary layouts verified with `bytecheck` prior to zero-copy dereference (never unchecked casts).
 - **Priority Lanes:** `0 = Control` > `1 = Interactive` > `2 = ToolCall` > `3 = BulkStream`. Schedulers **MUST** dequeue higher-priority lanes before lower-priority lanes.
 
 ### 2.3 Deterministic Error Codes
@@ -141,6 +142,6 @@ ZEP is **transport-agnostic**; any transport preserving frame boundaries or byte
 
 | URI Scheme | Binding | Framing | Primary Use Case |
 | :--- | :--- | :--- | :--- |
-| `zep+quic://` | QUIC + TLS 1.3 (ALPN `zep/1`) | 1:1 ZEP stream ↔ QUIC bi-stream | Remote LAN / WAN / VPS / Cloud |
+| `zep+quic://` | QUIC + TLS 1.3 (ALPN `zep/1`, 0-RTT reconnect) | 1:1 ZEP stream ↔ QUIC bi-stream | Remote LAN / WAN / VPS / Cloud |
 | `zep+wss://` | Binary WebSocket over TLS 1.3 | 1 ZEP frame = 1 binary WS message | HTTP-only reverse proxies / CDNs / Tunnels |
-| `zep+shm://` | Local IPC (optional accelerator) | Lock-free ring (`memfd` on Linux, local socket fallback elsewhere) | Sub-microsecond same-host agent swarms |
+| `zep+shm://` | Local IPC (optional accelerator) | Lock-free `memfd` ring + `F_SEAL_WRITE` slabs (Linux) / local socket fallback | Sub-microsecond same-host agent swarms |

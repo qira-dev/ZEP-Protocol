@@ -13,7 +13,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "2.1.0"
+version = "3.1.0"
 license = "MIT"
 repository = "https://github.com/qira-dev/ZEP-Protocol"
 description = "Zero-copy Execution Protocol (ZEP) — Open binary execution protocol specification & Rust reference implementation for AI agents"

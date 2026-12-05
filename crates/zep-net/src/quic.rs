@@ -30,12 +30,19 @@ impl QuicServer {
         self.endpoint.local_addr().map_err(NetError::Io)
     }
 
-    /// Accepts the next inbound QUIC connection and its primary bidirectional ZEP stream.
+    /// Accepts the next inbound QUIC connection (including 0-RTT early-data reconnects)
+    /// and its primary bidirectional ZEP stream.
     pub async fn accept(&self) -> Result<QuicTransport, NetError> {
         let incoming = self.endpoint.accept().await.ok_or(NetError::Closed)?;
-        let conn = incoming
-            .await
-            .map_err(|e| NetError::Transport(format!("quic accept: {e}")))?;
+        let connecting = incoming
+            .accept()
+            .map_err(|e| NetError::Transport(format!("quic accept start: {e}")))?;
+        let conn = match connecting.into_0rtt() {
+            Ok((conn, _zero_rtt_accepted)) => conn,
+            Err(connecting) => connecting
+                .await
+                .map_err(|e| NetError::Transport(format!("quic accept: {e}")))?,
+        };
         let (send, recv) = conn
             .accept_bi()
             .await
@@ -48,6 +55,90 @@ impl QuicServer {
             seq: 0,
             epoch: 1,
         })
+    }
+}
+
+/// Reusable `zep+quic://` client endpoint holding TLS 1.3 session tickets for true 0-RTT reconnect.
+pub struct QuicClientEndpoint {
+    endpoint: Endpoint,
+}
+
+impl QuicClientEndpoint {
+    pub fn new(trusted_cert_der: &[u8]) -> Result<Self, NetError> {
+        let tls = build_client_tls_config(trusted_cert_der, vec![ZEP_QUIC_ALPN.to_vec()])?;
+        let quic_tls = QuicClientConfig::try_from(tls)
+            .map_err(|e| NetError::Transport(format!("quic client tls: {e}")))?;
+        let client_cfg = ClientConfig::new(Arc::new(quic_tls));
+
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut endpoint = Endpoint::client(bind_addr)
+            .map_err(|e| NetError::Transport(format!("quic client bind: {e}")))?;
+        endpoint.set_default_client_config(client_cfg);
+        Ok(Self { endpoint })
+    }
+
+    /// Standard 1-RTT QUIC connect (warms the TLS 1.3 session ticket cache for future 0-RTT calls).
+    pub async fn connect(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<QuicTransport, NetError> {
+        let conn = self
+            .endpoint
+            .connect(addr, server_name)
+            .map_err(|e| NetError::Transport(format!("quic connect start: {e}")))?
+            .await
+            .map_err(|e| NetError::Transport(format!("quic connect: {e}")))?;
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Transport(format!("quic open_bi: {e}")))?;
+        Ok(QuicTransport {
+            _endpoint: None,
+            conn,
+            send,
+            recv,
+            seq: 0,
+            epoch: 1,
+        })
+    }
+
+    /// Reconnects using QUIC 0-RTT early data whenever a cached TLS 1.3 session ticket exists.
+    /// Returns `(transport, used_0rtt)` where `used_0rtt == true` means 0-RTT streams opened
+    /// immediately without waiting for the TLS handshake round-trip.
+    pub async fn connect_0rtt(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<(QuicTransport, bool), NetError> {
+        let connecting = self
+            .endpoint
+            .connect(addr, server_name)
+            .map_err(|e| NetError::Transport(format!("quic 0rtt start: {e}")))?;
+        let (conn, used_0rtt) = match connecting.into_0rtt() {
+            Ok((conn, _zero_rtt_accepted)) => (conn, true),
+            Err(connecting) => {
+                let conn = connecting
+                    .await
+                    .map_err(|e| NetError::Transport(format!("quic 1rtt fallback: {e}")))?;
+                (conn, false)
+            }
+        };
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| NetError::Transport(format!("quic open_bi: {e}")))?;
+        Ok((
+            QuicTransport {
+                _endpoint: None,
+                conn,
+                send,
+                recv,
+                seq: 0,
+                epoch: 1,
+            },
+            used_0rtt,
+        ))
     }
 }
 

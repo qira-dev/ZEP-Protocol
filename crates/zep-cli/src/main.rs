@@ -19,6 +19,7 @@ fn print_usage() {
          \n\
          USAGE:\n\
            zep info\n\
+           zep bench [--sec-only]\n\
            zep mcp-bridge [--root <dir>]\n\
            zep mint-token [--caps 1,2,3] [--prefix /path] [--ttl 3600]\n\
            zep import-manifest <file.json>\n",
@@ -34,13 +35,52 @@ fn cmd_info() {
     println!(
         "  Wire Header  : {HEADER_SIZE} bytes (little-endian, 8-byte aligned, hardware CRC32C)"
     );
+    println!("  Payloads     : rkyv + bytecheck zero-copy archives + F_SEAL_WRITE immutable slabs");
     println!(
         "  Max Payload  : {} MiB per frame (zero Base64)",
         MAX_FRAME_PAYLOAD / (1024 * 1024)
     );
-    println!("  Transports   : zep+shm:// (memfd+eventfd+pidfd), zep+quic:// (TLS 1.3), zep+wss:// (TLS 1.3)");
+    println!("  Transports   : zep+shm:// (memfd+eventfd+pidfd), zep+quic:// (TLS 1.3 + 0-RTT), zep+wss:// (TLS 1.3)");
     println!("  Security     : Noise_IK & Noise_XX (X25519 + ChaCha20-Poly1305 + BLAKE3) + Ed25519 zep-cap");
     println!("  Resilience   : Credit Flow Control (WINDOW_UPDATE), 4-Lane Priority, WAL RESUME, EXEC_DAG");
+    println!("  PC Worker    : 13 native PC-Control tools + ping (sandboxed, zero unsafe)");
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let cur = env::current_exe().map_err(|e| e.to_string())?;
+    let sibling = cur
+        .parent()
+        .map(|d| {
+            #[cfg(windows)]
+            {
+                d.join("zep-bench.exe")
+            }
+            #[cfg(not(windows))]
+            {
+                d.join("zep-bench")
+            }
+        })
+        .filter(|p| p.exists());
+
+    let status = if let Some(bin) = sibling {
+        std::process::Command::new(bin)
+            .args(args)
+            .status()
+            .map_err(|e| format!("failed to execute zep-bench: {e}"))?
+    } else {
+        std::process::Command::new("zep-bench")
+            .args(args)
+            .status()
+            .map_err(|e| {
+                format!("zep-bench binary not found alongside zep or in PATH ({e}); build with `cargo build --release -p zep-bench`")
+            })?
+    };
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("zep-bench exited with status {status}"))
+    }
 }
 
 fn cmd_mcp_bridge(args: &[String]) -> Result<(), String> {
@@ -213,6 +253,7 @@ fn main() {
             cmd_info();
             Ok(())
         }
+        "bench" => cmd_bench(&args[2..]),
         "mcp-bridge" => cmd_mcp_bridge(&args[2..]),
         "mint-token" => cmd_mint_token(&args[2..]),
         "import-manifest" => cmd_import_manifest(&args[2..]),

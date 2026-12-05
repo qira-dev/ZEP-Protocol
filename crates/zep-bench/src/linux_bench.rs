@@ -23,7 +23,7 @@ use zep_wire::{
     HEADER_SIZE,
 };
 
-const CAP_PING: u32 = 1;
+pub(crate) const CAP_PING: u32 = 1;
 const CAP_READ_TEXT: u32 = 2;
 const CAP_READ_BIN: u32 = 3;
 const CAP_LIST: u32 = 4;
@@ -612,7 +612,7 @@ fn handle_connection(ch: &mut ShmChannel, reg: &CapRegistry, sec_cfg: &WorkerSec
 
 // ---------- Persistent HTTP/1.1 Keep-Alive Client for Live Rust MCP Server ----------
 
-struct McpHttpClient {
+pub(crate) struct McpHttpClient {
     reader: BufReader<TcpStream>,
     auth_header: String,
     session_id: Option<String>,
@@ -633,7 +633,7 @@ impl McpHttpClient {
         })
     }
 
-    fn rpc(&mut self, method: &str, params: Value) -> io::Result<(Value, usize, usize)> {
+    pub(crate) fn rpc(&mut self, method: &str, params: Value) -> io::Result<(Value, usize, usize)> {
         let id = self.next_id;
         self.next_id += 1;
         let body = serde_json::to_vec(&json!({
@@ -790,15 +790,15 @@ fn find_pc_mcp_pid() -> Option<u32> {
     None
 }
 
-struct Stats {
-    p50_us: f64,
-    p95_us: f64,
-    p99_us: f64,
-    avg_us: f64,
-    ops_per_sec: f64,
+pub(crate) struct Stats {
+    pub(crate) p50_us: f64,
+    pub(crate) p95_us: f64,
+    pub(crate) p99_us: f64,
+    pub(crate) avg_us: f64,
+    pub(crate) ops_per_sec: f64,
 }
 
-fn compute_stats(mut samples_ns: Vec<u128>, total_ns: u128) -> Stats {
+pub(crate) fn compute_stats(mut samples_ns: Vec<u128>, total_ns: u128) -> Stats {
     samples_ns.sort_unstable();
     let n = samples_ns.len().max(1);
     let pct = |p: f64| -> f64 {
@@ -817,7 +817,9 @@ fn compute_stats(mut samples_ns: Vec<u128>, total_ns: u128) -> Stats {
     }
 }
 
-fn connect_zep_session(sock_path: &str) -> io::Result<(ShmChannel, HashMap<u32, [u8; 32]>)> {
+pub(crate) fn connect_zep_session(
+    sock_path: &str,
+) -> io::Result<(ShmChannel, HashMap<u32, [u8; 32]>)> {
     let stream = UnixStream::connect(sock_path)?;
     let mut ch = ShmChannel::connect_over_unix(&stream, 1)?;
     let mut resp = Vec::new();
@@ -941,8 +943,7 @@ fn connect_zep_e2ee_session(
     Ok((ch, noise, pins))
 }
 
-fn create_test_png_2mib(path: &Path) -> io::Result<usize> {
-    let size = 2 * 1024 * 1024;
+fn create_test_png_sized(path: &Path, size: usize) -> io::Result<usize> {
     let mut data = vec![0x5Au8; size];
     let png_sig: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     data[0..8].copy_from_slice(&png_sig);
@@ -953,19 +954,49 @@ fn create_test_png_2mib(path: &Path) -> io::Result<usize> {
     Ok(size)
 }
 
+fn create_test_png_2mib(path: &Path) -> io::Result<usize> {
+    create_test_png_sized(path, 2 * 1024 * 1024)
+}
+
+/// RAII guard: a spawned helper process is always killed and reaped, even if the
+/// benchmark panics or returns early (prevents orphaned workers holding pipes/sockets).
+pub(crate) struct ChildGuard(pub(crate) Child);
+
+impl std::ops::Deref for ChildGuard {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn spawn_worker(
     sock_path: &str,
     noise_secret: &[u8; 32],
     root_ed_pub: &[u8; 32],
-) -> io::Result<Child> {
+) -> io::Result<ChildGuard> {
     let exe = env::current_exe()?;
-    let mut child = Command::new(exe)
-        .arg("--worker")
-        .arg(sock_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    let mut child = ChildGuard(
+        Command::new(exe)
+            .arg("--worker")
+            .arg(sock_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
 
     if let Some(mut stdin) = child.stdin.take() {
         let mut buf = [0u8; 64];
@@ -1332,12 +1363,18 @@ fn run_phase3_security_suite(
 fn run_benchmarks(sec_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let repo_root = env::current_dir()?;
     let sock_path = format!("/tmp/zep_bench_worker_{}.sock", std::process::id());
-    let png_path = env::temp_dir().join(format!("zep_bench_tmp_2mb_{}.png", std::process::id()));
+    let png_path = repo_root.join(format!("zep_bench_tmp_2mb_{}.png", std::process::id()));
+    let png_5mb_path = repo_root.join(format!("zep_bench_tmp_5mb_{}.png", std::process::id()));
     let sample_file_buf = repo_root.join("README.md");
     let sample_file = sample_file_buf.to_string_lossy().into_owned();
     let sample_dir = repo_root.to_string_lossy().into_owned();
 
     let png_size = create_test_png_2mib(&png_path)?;
+    let png_5mb_size = if !sec_only {
+        create_test_png_sized(&png_5mb_path, 5 * 1024 * 1024)?
+    } else {
+        0
+    };
 
     // Ephemeral in-memory test keypairs for this benchmark run
     let server_noise_seed = [0x42u8; 32];
@@ -1346,6 +1383,8 @@ fn run_benchmarks(sec_only: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut worker = spawn_worker(&sock_path, &server_noise_seed, &root_auth.public_bytes())?;
     let worker_pid = worker.id();
+    // Measure true Idle Server RSS right after spawn, before mapping any client rings or buffers.
+    let idle_zep_rss = read_rss_kib(worker_pid);
 
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let mut zep_buf = Vec::with_capacity(2 * 1024 * 1024 + 64);
@@ -1791,7 +1830,13 @@ fn run_benchmarks(sec_only: bool) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap();
             let _ = zep_sec.send_raw_frame(&hdr, &ct);
             let _ = zep_sec.recv_frame_into(&mut zep_buf);
+
+            // ---------- BENCHMARK [4] & [P6]: Live Token Overhead + Full Protocol Matrix ----------
+            crate::extended_bench::run_phase6_full_matrix(&png_5mb_path, png_5mb_size, &mut mcp)?;
         }
+
+        // ---------- BENCHMARK [P2]: Phase 2 Exit Criteria (100k frames + 1 MiB SealedSlab) ----------
+        crate::extended_bench::run_phase2_exit_suite(&sock_path)?;
 
         // ---------- BENCHMARK 5: Full Phase 3 Black-Box Security Suite ----------
         run_phase3_security_suite(
@@ -1807,14 +1852,25 @@ fn run_benchmarks(sec_only: bool) -> Result<(), Box<dyn std::error::Error>> {
         let zep_rss = read_rss_kib(worker_pid);
         println!("[6] Live Process Memory Footprint (/proc/<pid>/status VmRSS)");
         println!(
-            "  Rust MCP server (pc_mcp)  : {}",
+            "  Rust MCP server (pc_mcp)        : {}",
             mcp_rss
                 .map(|k| format!("{:.2} MiB ({k} KiB)", k as f64 / 1024.0))
                 .unwrap_or_else(|| "not running".into())
         );
+        if let Some(idle_kib) = idle_zep_rss {
+            let idle_mib = idle_kib as f64 / 1024.0;
+            assert!(
+                idle_mib < 5.0,
+                "Idle ZEP worker RSS {:.2} MiB exceeded 5 MiB target",
+                idle_mib
+            );
+            println!(
+                "  ZEP worker IDLE (PID {:>7})   : {:.2} MiB ({idle_kib} KiB) [PASS < 5 MiB target]",
+                worker_pid, idle_mib
+            );
+        }
         println!(
-            "  ZEP SHM worker  (PID {:>5}): {}",
-            worker_pid,
+            "  ZEP worker ACTIVE (post-load)   : {}",
             zep_rss
                 .map(|k| format!("{:.2} MiB ({k} KiB)", k as f64 / 1024.0))
                 .unwrap_or_else(|| "unknown".into())
@@ -1832,6 +1888,7 @@ fn run_benchmarks(sec_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let _ = worker.wait();
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_file(&png_path);
+    let _ = fs::remove_file(&png_5mb_path);
     result
 }
 
@@ -1936,14 +1993,16 @@ fn run_stream_worker(sock_path: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_helper_worker(args: &[&str], sock_path: &str) -> io::Result<Child> {
+pub(crate) fn spawn_helper_worker(args: &[&str], sock_path: &str) -> io::Result<ChildGuard> {
     let exe = env::current_exe()?;
-    let child = Command::new(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    let child = ChildGuard(
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
     for _ in 0..100 {
         if Path::new(sock_path).exists() {
             return Ok(child);
@@ -2200,6 +2259,13 @@ pub fn run_main() {
     if args.len() == 3 && args[1] == "--stream-worker" {
         if let Err(e) = run_stream_worker(&args[2]) {
             eprintln!("zep-stream-worker error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.len() == 3 && args[1] == "--slab-worker" {
+        if let Err(e) = crate::extended_bench::run_slab_worker(&args[2]) {
+            eprintln!("zep-slab-worker error: {e}");
             std::process::exit(1);
         }
         return;

@@ -1,13 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 96" width="560" height="96" role="img" aria-label="ZEP Protocol">
-  <defs>
-    <linearGradient id="zepGradDark" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="55%" stop-color="#818CF8"/>
-      <stop offset="100%" stop-color="#34D399"/>
-    </linearGradient>
-  </defs>
-  <rect x="8" y="16" width="64" height="64" rx="14" fill="#0F172A" stroke="url(#zepGradDark)" stroke-width="2.5"/>
-  <path d="M24 34 H56 L26 62 H56" fill="none" stroke="url(#zepGradDark)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="90" y="54" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="38" font-weight="800" letter-spacing="1.5" fill="#F8FAFC">ZEP <tspan fill="url(#zepGradDark)">PROTOCOL</tspan></text>
-  <text x="92" y="75" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="600" letter-spacing="1.8" fill="#94A3B8">ZERO-COPY EXECUTION PROTOCOL · RUST</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 160" fill="none" role="img" aria-label="ZEP Protocol">
+  <!-- Isometric geometric Z-prism emblem (zero-copy frame + dual-mode ring) -->
+  <g transform="translate(20, 14)">
+    <!-- Outer architectural hexagonal frame (top-left & bottom-right facets) -->
+    <polygon points="66,4 122,36 122,58 66,26 24,50 24,78 10,70 10,36" fill="#F4F4F5"/>
+    <polygon points="66,128 10,96 10,74 66,106 108,82 108,54 122,62 122,96" fill="#F4F4F5"/>
+    <!-- Core razor-sharp geometric Z-bar -->
+    <polygon points="36,44 96,44 86,58 36,58" fill="#F4F4F5"/>
+    <polygon points="96,44 52,88 36,88 80,44" fill="#0EA5E9"/>
+    <polygon points="36,88 96,88 96,74 46,74" fill="#F4F4F5"/>
+    <!-- Accent lock-node -->
+    <polygon points="108,38 122,46 122,60 108,52" fill="#0EA5E9"/>
+  </g>
+  <text x="166" y="88" font-family="Inter,-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="54" font-weight="700" letter-spacing="-1.4" fill="#F8FAFC">ZEP <tspan fill="#0EA5E9">Protocol</tspan></text>
+  <text x="169" y="122" font-family="Inter,-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="14.5" font-weight="600" letter-spacing="2.4" fill="#94A3B8">ZERO-COPY EXECUTION. CRYPTOGRAPHICALLY PINNED.</text>
 </svg>

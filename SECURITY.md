@@ -9,7 +9,7 @@ ZEP is designed with non-optional cryptographic and memory-isolation boundaries:
 - **Capability Security:** Ed25519 attenuated capability tokens (`zep-cap`) with monotonic scope-narrowing enforcement, path-traversal blocking, expiry checks, and O(1) rate limiting.
 - **Anti-Rug-Pull Pinning:** Constant-time `BLAKE3` schema-hash pinning enforced on every `EXEC` and `EXEC_DAG` invocation.
 
-See [THREAT_MODEL.md](THREAT_MODEL.md) for the full threat matrix (T1–T7) and honest tradeoffs.
+See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full threat matrix (T1–T7) and honest tradeoffs.
 
 ## Reporting a Vulnerability
 

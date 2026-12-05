@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "zep-bench"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "blake3",
  "libc",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "zep-bridge"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "serde_json",
  "zep-core",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "zep-cli"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "serde_json",
  "zep-bridge",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "zep-core"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "zep-sec",
  "zep-wire",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "zep-net"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "futures-util",
  "quinn",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "zep-sec"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "zep-shm"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "libc",
  "zep-wire",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "zep-wire"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "blake3",
  "crc32c",

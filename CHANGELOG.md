@@ -2,9 +2,10 @@
 
 All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in this file.
 
-## [0.1.0] — 2026-12-06
+## [2.1.0] — 2026-12-06
 
 ### Added
+- **Protocol Specification (`spec/SPEC.md`, `spec/CONFORMANCE.md`):** Formal RFC-style ZEP v2.1.0 wire, security, state machine, transport binding, and 12-point conformance specification.
 - **Phase 1 (`zep-wire`, `zep-core`):** 32-byte little-endian aligned wire header with hardware `CRC32C`, 14 protocol opcodes, deterministic `SessionFsm`, compact zero-JSON binary codecs, and `CapRegistry`.
 - **Phase 2 (`zep-shm`):** Sealed `memfd_create` (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) lock-free SPSC shared-memory rings, `SO_PEERCRED` + `SCM_RIGHTS` FD passing, `eventfd` sleep/wake signaling, and TOCTOU-safe stack-copied header reads.
 - **Phase 3 (`zep-sec`):** Pure-Rust `Noise_IK` & `Noise_XX` (`X25519` + `ChaCha20-Poly1305` + `BLAKE3`) with `(epoch, seq)` AEAD nonce/AD binding, replay protection, automatic periodic rekeying, Ed25519 offline-attenuated capability tokens (`zep-cap`), O(1) rate limiting, and constant-time `BLAKE3` schema pinning.

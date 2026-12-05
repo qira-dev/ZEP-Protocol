@@ -88,7 +88,7 @@ impl McpInboundBridge {
                 "result": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "zep-bridge", "version": "0.1.0" }
+                    "serverInfo": { "name": "zep-bridge", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),

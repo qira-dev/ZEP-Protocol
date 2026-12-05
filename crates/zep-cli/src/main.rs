@@ -15,18 +15,22 @@ use zep_wire::{HEADER_SIZE, MAX_FRAME_PAYLOAD, ZEP_VERSION};
 
 fn print_usage() {
     eprintln!(
-        "zep — Zero-copy Execution Protocol CLI v0.1.0\n\
+        "zep — Zero-copy Execution Protocol CLI v{}\n\
          \n\
          USAGE:\n\
            zep info\n\
            zep mcp-bridge [--root <dir>]\n\
            zep mint-token [--caps 1,2,3] [--prefix /path] [--ttl 3600]\n\
-           zep import-manifest <file.json>\n"
+           zep import-manifest <file.json>\n",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
 fn cmd_info() {
-    println!("ZEP Protocol v{ZEP_VERSION}");
+    println!(
+        "ZEP Protocol v{} (wire v{ZEP_VERSION})",
+        env!("CARGO_PKG_VERSION")
+    );
     println!(
         "  Wire Header  : {HEADER_SIZE} bytes (little-endian, 8-byte aligned, hardware CRC32C)"
     );

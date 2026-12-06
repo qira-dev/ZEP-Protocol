@@ -12,6 +12,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SHM_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(target_vendor = "apple")]
+unsafe fn call_shm_open(
+    name: *const libc::c_char,
+    oflag: libc::c_int,
+    mode: libc::c_uint,
+) -> libc::c_int {
+    libc::shm_open(name, oflag, mode)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn call_shm_open(
+    name: *const libc::c_char,
+    oflag: libc::c_int,
+    mode: libc::mode_t,
+) -> libc::c_int {
+    libc::shm_open(name, oflag, mode)
+}
+
 /// A POSIX shared-memory segment backed by `shm_open` + `mmap(MAP_SHARED)`.
 /// Automatically unmaps, closes, and unlinks (when owned) on `Drop`.
 pub struct PosixShmSegment {
@@ -39,10 +57,10 @@ impl PosixShmSegment {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid posix shm name"))?;
 
         let fd = unsafe {
-            libc::shm_open(
+            call_shm_open(
                 name.as_ptr(),
                 libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                0o600 as libc::mode_t,
+                0o600,
             )
         };
         if fd < 0 {
@@ -96,7 +114,7 @@ impl PosixShmSegment {
         }
         let name = CString::new(name_str)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid posix shm name"))?;
-        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0 as libc::mode_t) };
+        let fd = unsafe { call_shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }

@@ -12,7 +12,12 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time"] }
 zep-bridge = { path = "../zep-bridge" }
 zep-core = { path = "../zep-core" }
+zep-daemon = { path = "../zep-daemon" }
+zep-llm = { path = "../zep-llm" }
+zep-net = { path = "../zep-net" }
 zep-sec = { path = "../zep-sec" }
+zep-shm = { path = "../zep-shm" }
 zep-wire = { path = "../zep-wire" }

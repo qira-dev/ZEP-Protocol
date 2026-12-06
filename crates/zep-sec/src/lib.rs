@@ -7,12 +7,15 @@
 //!   anti-escalation verification, path-traversal defense, expiry, and rate limiting.
 //! - `pinning`: Constant-time BLAKE3 schema-hash pinning against tool-poisoning / rug-pulls.
 
+pub mod approval;
 pub mod capability;
 pub mod noise;
 pub mod pinning;
 
 use std::fmt;
 use zep_wire::ErrorCode;
+
+pub use approval::{sign_approval, verify_approval};
 
 pub use capability::{
     AttenuationBlock, AuthorityKeypair, CapabilityScope, CapabilityToken, RateLimiter,

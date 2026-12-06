@@ -382,6 +382,22 @@ fn format_job_line(j: &JobEntry) -> String {
     )
 }
 
+/// Resolves the best available POSIX shell on Unix (`bash` when present, otherwise `/bin/sh`
+/// so minimal FreeBSD, OpenBSD, NetBSD, and Alpine Linux environments work out of the box).
+#[cfg(unix)]
+fn detect_unix_shell() -> (&'static str, &'static str) {
+    let has_bash = Path::new("/bin/bash").exists()
+        || Path::new("/usr/bin/bash").exists()
+        || std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("bash").is_file())
+        });
+    if has_bash {
+        ("bash", "-lc")
+    } else {
+        ("/bin/sh", "-c")
+    }
+}
+
 /// Spawns a shell command inside its own OS process group (safe std API, zero unsafe).
 pub(crate) fn spawn_shell_child(
     clean_cmd: &str,
@@ -391,8 +407,9 @@ pub(crate) fn spawn_shell_child(
     #[cfg(unix)]
     let mut cmd = {
         use std::os::unix::process::CommandExt;
-        let mut c = Command::new("bash");
-        c.arg("-lc").arg(clean_cmd);
+        let (shell, flag) = detect_unix_shell();
+        let mut c = Command::new(shell);
+        c.arg(flag).arg(clean_cmd);
         c.process_group(0);
         c
     };

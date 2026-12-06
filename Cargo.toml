@@ -7,13 +7,16 @@ members = [
     "crates/zep-core",
     "crates/zep-net",
     "crates/zep-bridge",
+    "crates/zep-llm",
+    "crates/zep-daemon",
+    "crates/zep-ffi",
     "crates/zep-cli",
     "crates/zep-bench",
 ]
 
 [workspace.package]
 edition = "2021"
-version = "3.1.0"
+version = "4.0.0"
 license = "MIT"
 repository = "https://github.com/qira-dev/ZEP-Protocol"
 description = "Zero-copy Execution Protocol (ZEP) — Open binary execution protocol specification & Rust reference implementation for AI agents"

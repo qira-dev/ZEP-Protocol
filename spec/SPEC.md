@@ -1,8 +1,9 @@
-# ZEP — Zero-copy Execution Protocol Specification (v3.1.0)
+# ZEP — Zero-copy Execution Protocol Specification (v4.0.0)
 
-**Status:** Release Standard (`v3.1.0`)  
-**Wire Version:** `0x01`  
-**Transport Independence:** Normative over any ordered, message- or byte-stream transport (`zep+quic://`, `zep+wss://`, `zep+shm://`, or custom bindings).
+**Status:** Release Standard (`v4.0.0`)  
+**Wire Version:** `0x01` (forward-compatible with v3.1.0; extends flags, opcodes `0x0F`–`0x13`, `ZEP-Canon` cross-language codec, multimodal `MediaType`, and `/.well-known/zep.json` discovery)  
+**Transport Independence:** Normative over any ordered, message- or byte-stream transport (`zep+quic://`, `zep+wss://`, `zep+shm://`, or custom bindings).  
+**Golden Binary Test Vectors:** `spec/vectors/*.bin` (normative byte-for-byte fixtures verified by Rust, Python, TypeScript/Node.js, and C11).
 
 The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, and **MAY** in this document are to be interpreted as described in RFC 2119.
 
@@ -10,12 +11,12 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, and **MAY** in t
 
 ## 1. Scope & Design Principles
 
-ZEP defines a **transport-agnostic, language-agnostic, capability-secured binary execution protocol** for AI agents and tool providers. Any conforming client or server—implemented in Rust, Go, TypeScript, Python, C, or C++—MUST interoperate purely from this specification.
+ZEP defines a **transport-agnostic, language-agnostic, LLM-provider-agnostic, capability-secured binary execution protocol** for AI agents and tool providers. Any conforming client or server—implemented in Rust, Python, TypeScript/Node.js, Go, C, or C++—MUST interoperate purely from this specification and `spec/vectors/*.bin`.
 
-1. **Single Binary Wire Contract:** Every transport binding carries the exact same 32-byte little-endian header followed by raw binary payload bytes (zero JSON-RPC wrapper, zero Base64 inflation).
-2. **Progressive Discovery & Batched Execution:** Capabilities are indexed via compact `CAP_INDEX` digests, fetched on-demand via `CAP_SCHEMA`, and chained server-side via `EXEC_DAG` (`$PREV` piping).
-3. **Non-Optional Cryptographic Integrity:** End-to-end encryption (`Noise_IK` / `Noise_XX`), offline-attenuated `Ed25519` capability tokens (`zep-cap`), and constant-time `BLAKE3` schema-hash pinning are first-class protocol primitives.
-4. **Deterministic Resilience:** Credit-based `WINDOW_UPDATE` flow control, 4-lane priority preemption, monotonic `epoch` recovery, `idempotency_key` deduplication, and byte-offset `RESUME` leases.
+1. **Single Binary Wire Contract (`ZEP-Canon` + optional `rkyv`):** Every transport binding carries the exact same 32-byte little-endian header followed by raw binary payload bytes (zero JSON-RPC wrapper, zero Base64 inflation). `ZEP-Canon` (`flags::CODEC_CANON = 0x40`) is the normative language-neutral binary codec; `rkyv` + `bytecheck` is an optional Rust-to-Rust zero-copy local fast path.
+2. **Progressive Discovery, Multimodal Types & Batched Execution:** Capabilities are indexed via compact `CAP_INDEX` digests, fetched on-demand via `CAP_SCHEMA`, chained server-side via `EXEC_DAG` (`$PREV` piping), and returned as typed multimodal `TypedResultPayload` parts (`UTF-8`, `JSON`, `PNG`, `JPEG`, `WEBP`, `PDF`, `WAV`, `Arrow IPC`, `F_SEAL_WRITE` Slabs).
+3. **Non-Optional Cryptographic Integrity:** End-to-end encryption (`Noise_IK` / `Noise_XX`), offline-attenuated `Ed25519` capability tokens (`zep-cap`), constant-time `BLAKE3` schema-hash pinning, and cryptographic `Ed25519` Human-in-the-Loop approvals (`APPROVAL_REQ` / `APPROVAL_RESP`) are first-class protocol primitives.
+4. **Zero-MCP Direct LLM Interoperability & Standard Discovery:** Standalone `zepd` services advertise endpoints and cryptographic identities via `GET /.well-known/zep.json` (remote) and `$XDG_RUNTIME_DIR/zep/services.d/*.json` (local), exchange owner/OAuth grants at `POST /zep/token`, and project capabilities directly into Gemini, Anthropic Claude, OpenAI, and Ollama function-calling APIs without MCP or UTCP.
 
 ---
 
@@ -47,35 +48,72 @@ All multi-byte integer fields are encoded in **little-endian** byte order. Every
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- Receivers **MUST** verify `magic == b"ZEP\0"`, `header_crc32c == CRC32C(bytes[0..28])`, `version == 0x01`, valid `opcode`, valid `lane`, and `payload_len <= MAX_FRAME_PAYLOAD` (default `16 MiB`) before reading or parsing the payload.
+- Receivers **MUST** verify `magic == b"ZEP\0"`, `header_crc32c == CRC32C_Castagnoli(bytes[0..28])` (reflected polynomial `0x82F63B78`), `version == 0x01`, valid `opcode` (`0x01..=0x13`), valid `lane` (`0..=3`), and `payload_len <= MAX_FRAME_PAYLOAD` (default `16 MiB`) before reading or parsing the payload.
 - On shared-memory transports, receivers **MUST** copy bytes `0..32` into private memory prior to validation (TOCTOU protection).
 
-### 2.1 Opcodes
+### 2.1 Opcodes (19 Total)
 
 | Code | Name | Lane (Typical) | Semantics |
 | :---: | :--- | :--- | :--- |
-| `0x01` | `HELLO` | `Control` | Version negotiation & Noise handshake message |
+| `0x01` | `HELLO` | `Control` | Version/codec negotiation & Noise handshake message |
 | `0x02` | `AUTH` | `Control` | Encrypted `zep-cap` Ed25519 capability token presentation |
 | `0x03` | `CAP_INDEX` | `Interactive` | Compact capability catalog (`cap_id`, `name`, `tags`, `schema_blake3`) |
 | `0x04` | `CAP_SCHEMA` | `Interactive` | On-demand full schema fetch by `cap_id` |
 | `0x05` | `EXEC` | `ToolCall` | Single capability execution (`cap_id`, `schema_blake3`, `idempotency_key`, `arg`) |
 | `0x06` | `EXEC_DAG` | `ToolCall` | Bounded multi-step server-side pipeline (`idempotency_key`, `steps[1..=64]`) |
 | `0x07` | `DATA` | `BulkStream` | Streaming binary/text output chunk |
-| `0x08` | `RESULT` | `ToolCall` | Terminal execution result (`status: u32`, `body: bytes`) |
+| `0x08` | `RESULT` | `ToolCall` | Terminal execution result (`ResultPayload` or multimodal `TypedResultPayload`) |
 | `0x09` | `CANCEL` | `Control` | Preemptive stream/job cancellation |
 | `0x0A` | `WINDOW_UPDATE` | `Control` | Credit replenishment (`stream_id: u32`, `credit_delta: u32`) |
 | `0x0B` | `HEARTBEAT` | `Control` | Liveness & epoch sync |
 | `0x0C` | `RESUME` | `Control` | WAL-backed job reattachment (`job_id: u64`, `byte_offset: u64`) |
 | `0x0D` | `ERROR` | `Control` | Deterministic `ErrorCode` (`u16`) + diagnostic UTF-8 message |
 | `0x0E` | `CLOSE` | `Control` | Graceful session drain and teardown |
+| `0x0F` | `PROGRESS` | `Interactive` | Structured progress update (`stream_id`, `completed`, `total`, `stage`) |
+| `0x10` | `SUBSCRIBE` | `Interactive` | Subscribe/unsubscribe to live resource URIs (exact, prefix `/*`, or wildcard `*`) |
+| `0x11` | `EVENT` | `Interactive` | Real-time resource push event (`sub_id`, `revision`, `media_type`, `uri`, `data`) |
+| `0x12` | `APPROVAL_REQ` | `Control` | Pause sensitive execution and request owner signature over `(approval_id, cap_id, args_blake3)` |
+| `0x13` | `APPROVAL_RESP` | `Control` | Fixed 113-byte owner-signed Ed25519 approval/denial bound to `APPROVAL_REQ` |
 
 ### 2.2 Flags & Priority Lanes
 
-- **Flags:** `0x01 = E2EE`, `0x02 = COMPRESSED_ZSTD`, `0x04 = END_STREAM`, `0x08 = PRIORITY_HIGH`, `0x10 = BATCH_DAG`, `0x20 = SLAB` (local-only immutable `F_SEAL_WRITE` `memfd` slab descriptor passed via `SCM_RIGHTS`).
-- **Structured Payloads:** `CAP_INDEX`, `CAP_SCHEMA`, `EXEC`, `EXEC_DAG`, and `RESULT` use `rkyv` archived binary layouts verified with `bytecheck` prior to zero-copy dereference (never unchecked casts).
+- **Flags:**
+  - `0x01 = E2EE` — Payload is ChaCha20-Poly1305 encrypted under the active Noise session.
+  - `0x02 = COMPRESSED_ZSTD` — Payload compressed with Zstd prior to encryption.
+  - `0x04 = END_STREAM` — Terminal frame on `stream_id`.
+  - `0x08 = PRIORITY_HIGH` — Elevated scheduling hint within lane.
+  - `0x10 = BATCH_DAG` — Payload belongs to an `EXEC_DAG` pipeline.
+  - `0x20 = SLAB` — Local-only immutable `F_SEAL_WRITE` `memfd` slab descriptor passed via `SCM_RIGHTS`.
+  - `0x40 = CODEC_CANON` — Payload uses normative language-neutral `ZEP-Canon` encoding (when unset, legacy Rust `rkyv` + `bytecheck` fast path is used).
 - **Priority Lanes:** `0 = Control` > `1 = Interactive` > `2 = ToolCall` > `3 = BulkStream`. Schedulers **MUST** dequeue higher-priority lanes before lower-priority lanes.
 
-### 2.3 Deterministic Error Codes
+### 2.3 Normative `ZEP-Canon` Binary Grammar
+
+All integers are unsigned little-endian. Primitive helpers:
+- `str`: `u16_le len || utf8_bytes[len]` (strict UTF-8 validation required).
+- `bytes`: `u32_le len || raw_bytes[len]`.
+- `hash32`: exact 32 raw bytes (`BLAKE3`).
+- Receivers **MUST** reject trailing unparsed bytes with `DecodeError(12)`.
+
+| Payload | Exact `ZEP-Canon` Byte Layout | Golden Vector |
+| :--- | :--- | :--- |
+| `CapIndexPayload` | `u32 count` (`<= 65536`) `|| count * (u32 cap_id || hash32 schema_blake3 || str name || str tags)` | `spec/vectors/cap_index_canon.bin` |
+| `CapSchemaResponse` | `u32 cap_id || hash32 schema_blake3 || bytes schema_bytes` | `spec/vectors/cap_schema_canon.bin` |
+| `ExecRequest` | `u32 cap_id || hash32 schema_blake3 || u128 idempotency_key || bytes arg` | `spec/vectors/exec_canon.bin` |
+| `ExecDagRequest` | `u128 idempotency_key || u32 count` (`<= 64`) `|| count * (u32 cap_id || hash32 schema_blake3 || bytes arg)` | `spec/vectors/exec_dag_canon.bin` |
+| `ResultPayload` | `u32 status || bytes body` | `spec/vectors/result_canon.bin` |
+| `TypedResultPayload` | `u32 status || u16 count` (`<= 64`) `|| count * (u16 media_type || u8 is_slab [0..=1] || u8 reserved [0] || bytes data)` | `spec/vectors/typed_result_canon.bin` |
+| `ProgressPayload` | `u32 stream_id || u64 completed || u64 total || str stage` | `spec/vectors/progress_canon.bin` |
+| `SubscribePayload` | `u32 sub_id || u8 unsubscribe [0..=1] || str uri` | `spec/vectors/subscribe_canon.bin` |
+| `EventPayload` | `u32 sub_id || u64 revision || u16 media_type || str uri || bytes data` | `spec/vectors/event_canon.bin` |
+| `ApprovalReqPayload` | `u64 approval_id || u32 cap_id || hash32 args_blake3 || str summary` | `spec/vectors/approval_req_canon.bin` |
+| `ApprovalRespPayload` | Fixed 113 B: `u64 approval_id || u8 approved [0..=1] || u64 expires_at_unix || pubkey[32] || sig[64]` | `spec/vectors/approval_resp_canon.bin` |
+
+### 2.4 Multimodal `MediaType` Registry (`u16`)
+
+`1 = text/plain (Utf8Text)`, `2 = application/json (Json)`, `3 = image/png (ImagePng)`, `4 = image/jpeg (ImageJpeg)`, `5 = image/webp (ImageWebp)`, `6 = application/pdf (Pdf)`, `7 = audio/wav (AudioWav)`, `8 = application/octet-stream (OctetStream)`, `9 = application/vnd.apache.arrow.ipc (ArrowIpc)`, `10 = text/markdown (MarkdownSkill)`. When `is_slab == 1`, `data` MUST be an exact 40-byte `SlabDescriptor`.
+
+### 2.5 Deterministic Error Codes
 
 | Code | Name | Meaning |
 | :---: | :--- | :--- |
@@ -90,7 +128,7 @@ All multi-byte integer fields are encoded in **little-endian** byte order. Every
 | `9` | `SchemaDrift` | `BLAKE3` schema pin mismatch (rug pull / tool poisoning) |
 | `10` | `CapNotFound` | Unknown `cap_id` |
 | `11` | `ExecFailed` | Tool execution error |
-| `12` | `DecodeError` | Malformed binary payload |
+| `12` | `DecodeError` | Malformed binary payload or trailing bytes |
 | `13` | `FlowControlViolation` | Credit window overdrawn or invalid `WINDOW_UPDATE` |
 | `14` | `CryptoError` | Noise handshake or ChaCha20-Poly1305 AEAD failure |
 | `15` | `ReplayDetected` | `seq <= last_accepted_seq` on E2EE session |
@@ -98,6 +136,8 @@ All multi-byte integer fields are encoded in **little-endian** byte order. Every
 | `17` | `ScopeDenied` | Capability, path prefix, timeout, rate limit, or delegation denied |
 | `18` | `LeaseExpired` | Session/job recovery lease expired |
 | `19` | `JobNotFound` | Unknown `job_id` on `RESUME` |
+| `20` | `ApprovalDenied` | Owner denied sensitive action or approval signature invalid/expired/mismatched |
+| `21` | `ApprovalRequired` | Sensitive capability paused pending signed `APPROVAL_RESP` |
 
 ---
 
@@ -116,7 +156,7 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 
 ---
 
-## 4. Cryptography & Capability Security
+## 4. Cryptography, Capability Tokens & Human-in-the-Loop Approval
 
 ### 4.1 Noise E2EE Profile
 - **Patterns:** `Noise_IK_25519_ChaChaPoly_BLAKE3` (known responder static key, 1-RTT) and `Noise_XX_25519_ChaChaPoly_BLAKE3` (first-contact mutual auth, 1.5-RTT).
@@ -134,14 +174,24 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 - Every `EXEC` and `EXEC_DAG` step carries `schema_blake3: [u8; 32]`.
 - Servers **MUST** compare `schema_blake3` against the registered capability's `BLAKE3(canonical_schema)` in constant time and reject mismatches with `SchemaDrift(9)`.
 
+### 4.4 Cryptographic Human-in-the-Loop Approval
+- Sensitive capabilities emit `APPROVAL_REQ(approval_id, cap_id, args_blake3, summary)`.
+- The trusted owner signs `("ZEP-APPROVAL-V1" || approval_id_le || cap_id_le || args_blake3 || approved_u8 || expires_at_unix_le)` with Ed25519 and replies with 113-byte `APPROVAL_RESP`.
+- Workers **MUST** reject approvals with mismatched `args_blake3`, untrusted `approver_pubkey`, expired `expires_at_unix`, or invalid signature with `ApprovalDenied(20)`.
+
 ---
 
-## 5. Transport Bindings
+## 5. Discovery, Federation & Transport Bindings
 
-ZEP is **transport-agnostic**; any transport preserving frame boundaries or byte ordering MAY carry ZEP:
+### 5.1 Standard Discovery
+- **Remote (`GET /.well-known/zep.json`):** Publishes `zep_version`, `wire_version`, `codecs`, `server_id`, `noise_static_pubkey`, `root_authority_pubkey`, `transports[]`, optional `auth.token_exchange_url`, and `capabilities_digest_blake3`.
+- **Local (`$XDG_RUNTIME_DIR/zep/services.d/<name>.json`):** `0600` per-user descriptors automatically registered by `zepd` on startup and removed on clean shutdown.
+- **Zero-Trust Token Exchange (`POST /zep/token`):** Exchanges an owner grant or OAuth 2.1 credential for a short-lived, scope-attenuated Ed25519 `zep-cap` token bound to `subject_pubkey_hex`.
+
+### 5.2 Transport Bindings
 
 | URI Scheme | Binding | Framing | Primary Use Case |
 | :--- | :--- | :--- | :--- |
 | `zep+quic://` | QUIC + TLS 1.3 (ALPN `zep/1`, 0-RTT reconnect) | 1:1 ZEP stream ↔ QUIC bi-stream | Remote LAN / WAN / VPS / Cloud |
 | `zep+wss://` | Binary WebSocket over TLS 1.3 | 1 ZEP frame = 1 binary WS message | HTTP-only reverse proxies / CDNs / Tunnels |
-| `zep+shm://` | Local IPC (optional accelerator) | Lock-free `memfd` ring + `F_SEAL_WRITE` slabs (Linux) / local socket fallback | Sub-microsecond same-host agent swarms |
+| `zep+shm://` | Local IPC accelerator (Linux `memfd` + `F_SEAL_WRITE` slabs; macOS/BSD POSIX `shm_open` + `mmap`; Windows loopback fallback) | 32B header + payload / zero-copy slab fd | Sub-microsecond same-host agent swarms |

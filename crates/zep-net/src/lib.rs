@@ -6,6 +6,7 @@
 //! - `quic`: Remote QUIC transport (`zep+quic://`, 1:1 stream mapping over TLS 1.3 via `quinn`).
 //! - `ws`: Binary WebSocket-over-TLS 1.3 fallback (`zep+wss://`, Cloudflare/HTTP-proxy friendly).
 
+pub mod discovery;
 pub mod quic;
 pub mod shm;
 pub mod tls;
@@ -17,6 +18,12 @@ use std::io;
 use std::pin::Pin;
 use zep_wire::{ErrorCode, FrameHeader, Lane, Opcode};
 
+pub use discovery::{
+    decode_hex32, decode_hex_vec, default_services_dir, discover_local_services, hex_encode,
+    write_local_descriptor, AuthDiscovery, LocalServiceDescriptor, TokenExchangeRequest,
+    TokenExchangeResponse, TransportEndpoint, ZepDiscoveryManifest, TOKEN_EXCHANGE_PATH,
+    WELL_KNOWN_PATH,
+};
 pub use quic::{QuicClientEndpoint, QuicServer, QuicTransport};
 pub use shm::ShmTransport;
 pub use tls::{

@@ -1,0 +1,334 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  ErrorCode,
+  Flags,
+  Lane,
+  MediaType,
+  Opcode,
+  ZepWireError,
+  decodeApprovalReqCanon,
+  decodeApprovalRespCanon,
+  decodeCapIndexCanon,
+  decodeCapSchemaCanon,
+  decodeEventCanon,
+  decodeExecCanon,
+  decodeExecDagCanon,
+  decodeFrameHeader,
+  decodeProgressCanon,
+  decodeResultCanon,
+  decodeSubscribeCanon,
+  decodeTypedResultCanon,
+  discoverWellKnown,
+  encodeApprovalReqCanon,
+  encodeApprovalRespCanon,
+  encodeCapIndexCanon,
+  encodeCapSchemaCanon,
+  encodeEventCanon,
+  encodeExecCanon,
+  encodeExecDagCanon,
+  encodeFrameHeader,
+  encodeProgressCanon,
+  encodeResultCanon,
+  encodeSubscribeCanon,
+  encodeTypedResultCanon,
+  exchangeToken,
+} from "../src/index.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const VECTORS_DIR = path.resolve(__dirname, "..", "..", "..", "spec", "vectors");
+const enc = new TextEncoder();
+
+function readVec(name) {
+  return new Uint8Array(fs.readFileSync(path.join(VECTORS_DIR, name)));
+}
+
+function filled(byte, len) {
+  return new Uint8Array(len).fill(byte);
+}
+
+test("32-byte FrameHeader + CRC32C golden vectors (valid and BadCrc)", () => {
+  const hdr = {
+    version: 1,
+    opcode: Opcode.EXEC,
+    flags: Flags.E2EE | Flags.END_STREAM | Flags.CODEC_CANON,
+    lane: Lane.TOOL_CALL,
+    streamId: 7,
+    payloadLen: 512,
+    seq: 42n,
+    epoch: 3,
+  };
+  const expected = readVec("header_exec.bin");
+  assert.deepEqual(encodeFrameHeader(hdr), expected);
+  assert.deepEqual(decodeFrameHeader(expected), hdr);
+
+  const bad = readVec("header_bad_crc.bin");
+  assert.throws(
+    () => decodeFrameHeader(bad),
+    (err) => err instanceof ZepWireError && err.code === ErrorCode.BAD_CRC
+  );
+});
+
+test("All 11 ZEP-Canon v4.0 payloads match spec/vectors/*.bin byte-for-byte", () => {
+  const cases = [
+    [
+      "cap_index_canon.bin",
+      {
+        entries: [
+          {
+            capId: 1,
+            name: "ping",
+            tags: "health,core",
+            schemaBlake3: filled(0x11, 32),
+          },
+          {
+            capId: 2,
+            name: "read_file",
+            tags: "fs,read",
+            schemaBlake3: filled(0x22, 32),
+          },
+        ],
+      },
+      encodeCapIndexCanon,
+      decodeCapIndexCanon,
+    ],
+    [
+      "cap_schema_canon.bin",
+      {
+        capId: 2,
+        schemaBlake3: filled(0x22, 32),
+        schemaBytes: enc.encode('{"type":"object"}'),
+      },
+      encodeCapSchemaCanon,
+      decodeCapSchemaCanon,
+    ],
+    [
+      "exec_canon.bin",
+      {
+        capId: 2,
+        schemaBlake3: filled(0x22, 32),
+        idempotencyKey: 0x0102030405060708090a0b0c0d0e0f10n,
+        arg: enc.encode("README.md"),
+      },
+      encodeExecCanon,
+      decodeExecCanon,
+    ],
+    [
+      "exec_dag_canon.bin",
+      {
+        idempotencyKey: 0xfeedfacecafebabe0000000000000001n,
+        steps: [
+          {
+            capId: 2,
+            schemaBlake3: filled(0x22, 32),
+            arg: enc.encode("Cargo.toml"),
+          },
+          {
+            capId: 5,
+            schemaBlake3: filled(0x55, 32),
+            arg: enc.encode("$PREV"),
+          },
+        ],
+      },
+      encodeExecDagCanon,
+      decodeExecDagCanon,
+    ],
+    [
+      "result_canon.bin",
+      { status: 0, body: enc.encode("pong") },
+      encodeResultCanon,
+      decodeResultCanon,
+    ],
+    [
+      "typed_result_canon.bin",
+      {
+        status: 0,
+        parts: [
+          {
+            mediaType: MediaType.UTF8_TEXT,
+            isSlab: false,
+            data: enc.encode("captured 1920x1080"),
+          },
+          {
+            mediaType: MediaType.IMAGE_PNG,
+            isSlab: false,
+            data: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+          },
+        ],
+      },
+      encodeTypedResultCanon,
+      decodeTypedResultCanon,
+    ],
+    [
+      "progress_canon.bin",
+      { streamId: 7, completed: 75n, total: 100n, stage: "indexing" },
+      encodeProgressCanon,
+      decodeProgressCanon,
+    ],
+    [
+      "subscribe_canon.bin",
+      { subId: 11, unsubscribe: false, uri: "file:///workspace/*" },
+      encodeSubscribeCanon,
+      decodeSubscribeCanon,
+    ],
+    [
+      "event_canon.bin",
+      {
+        subId: 11,
+        revision: 4n,
+        mediaType: MediaType.JSON,
+        uri: "file:///workspace/a.rs",
+        data: enc.encode('{"event":"modified"}'),
+      },
+      encodeEventCanon,
+      decodeEventCanon,
+    ],
+    [
+      "approval_req_canon.bin",
+      {
+        approvalId: 9001n,
+        capId: 6,
+        argsBlake3: filled(0xab, 32),
+        summary: "write_file Cargo.toml",
+      },
+      encodeApprovalReqCanon,
+      decodeApprovalReqCanon,
+    ],
+    [
+      "approval_resp_canon.bin",
+      {
+        approvalId: 9001n,
+        approved: true,
+        expiresAtUnix: 1900000000n,
+        approverPubkey: filled(0x33, 32),
+        signature: filled(0x44, 64),
+      },
+      encodeApprovalRespCanon,
+      decodeApprovalRespCanon,
+    ],
+  ];
+
+  for (const [name, obj, encode, decode] of cases) {
+    const expected = readVec(name);
+    const actual = encode(obj);
+    assert.deepEqual(actual, expected, `encode mismatch for ${name}`);
+    assert.deepEqual(decode(expected), obj, `decode mismatch for ${name}`);
+  }
+});
+
+test("discoverWellKnown and exchangeToken HTTP helpers", async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/.well-known/zep.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ zep_version: "4.0.0", service_name: "test-zepd" }));
+      return;
+    }
+    if (req.url === "/zep/token" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          token_hex: "deadbeef",
+          root_pubkey_hex: "00".repeat(32),
+          expires_at_unix: 1900000000,
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const manifest = await discoverWellKnown(`http://127.0.0.1:${port}`);
+    assert.equal(manifest.zep_version, "4.0.0");
+    assert.equal(manifest.service_name, "test-zepd");
+
+    const tok = await exchangeToken(`http://127.0.0.1:${port}`, {
+      subject_pubkey_hex: "11".repeat(32),
+      cap_ids: [1, 2],
+      ttl_secs: 600,
+    });
+    assert.equal(tok.token_hex, "deadbeef");
+  } finally {
+    server.close();
+  }
+});
+
+test("live cross-process zepd discovery and Ed25519 zep-cap token exchange", async (t) => {
+  const repoRoot = path.resolve(__dirname, "..", "..", "..");
+  const exe = process.platform === "win32" ? "zepd.exe" : "zepd";
+  const zepdBin = path.join(repoRoot, "target", "release", exe);
+  if (!fs.existsSync(zepdBin)) {
+    t.skip("zepd release binary not built yet");
+    return;
+  }
+
+  const child = spawn(
+    zepdBin,
+    [
+      "--id",
+      "ts-test-zepd",
+      "--root",
+      repoRoot,
+      "--http",
+      "127.0.0.1:0",
+      "--quic",
+      "127.0.0.1:0",
+      "--wss",
+      "127.0.0.1:0",
+      "--no-local-reg",
+    ],
+    {
+      env: { ...process.env, ZEP_OWNER_GRANT: "ts-live-test-grant" },
+      stdio: ["ignore", "pipe", "pipe"],
+    }
+  );
+
+  try {
+    const discoveryUrl = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("zepd startup timeout")), 5000);
+      child.stdout.on("data", (chunk) => {
+        buf += chunk.toString("utf-8");
+        const m = buf.match(/Discovery\s*:\s*(http:\/\/\S+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`zepd exited early (${code})`));
+      });
+    });
+
+    const baseUrl = discoveryUrl.replace(/\/\.well-known\/zep\.json$/, "");
+    const manifest = await discoverWellKnown(baseUrl);
+    assert.equal(manifest.server_id, "ts-test-zepd");
+    assert.equal(manifest.wire_version, 1);
+    assert.ok(manifest.codecs.includes("zep-canon"));
+    assert.ok(manifest.transports.length >= 2);
+
+    const tok = await exchangeToken(baseUrl, {
+      grant_type: "owner_grant",
+      credential: "ts-live-test-grant",
+      subject_pubkey_hex: "33".repeat(32),
+      requested_caps: [1, 2, 3],
+      requested_prefixes: [],
+      ttl_secs: 120,
+    });
+    assert.ok(tok.token_hex.startsWith("5a434150")); // "ZCAP" magic
+    assert.equal(tok.noise_static_pubkey, manifest.noise_static_pubkey);
+  } finally {
+    child.kill();
+    await new Promise((resolve) => child.once("exit", resolve));
+  }
+});

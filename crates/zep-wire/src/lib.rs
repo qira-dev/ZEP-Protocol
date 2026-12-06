@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod canon;
+
+pub use canon::{
+    ApprovalReqPayload, ApprovalRespPayload, CodecKind, ContentPart, EventPayload, MediaType,
+    ProgressPayload, SubscribePayload, TypedResultPayload, MAX_CONTENT_PARTS,
+};
+
 use std::fmt;
 
 pub const ZEP_MAGIC: [u8; 4] = *b"ZEP\0";
@@ -17,6 +24,8 @@ pub mod flags {
     /// Payload is a [`crate::SlabDescriptor`]; the bytes live in a sealed, immutable `memfd`
     /// slab passed out-of-band over the bootstrap Unix socket (`SCM_RIGHTS`). Local-only.
     pub const SLAB: u8 = 0x20;
+    /// Payload uses the normative language-neutral `ZEP-Canon` binary encoding instead of `rkyv`.
+    pub const CODEC_CANON: u8 = 0x40;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +66,11 @@ pub enum Opcode {
     Resume = 0x0C,
     Error = 0x0D,
     Close = 0x0E,
+    Progress = 0x0F,
+    Subscribe = 0x10,
+    Event = 0x11,
+    ApprovalReq = 0x12,
+    ApprovalResp = 0x13,
 }
 
 impl Opcode {
@@ -76,6 +90,11 @@ impl Opcode {
             0x0C => Some(Self::Resume),
             0x0D => Some(Self::Error),
             0x0E => Some(Self::Close),
+            0x0F => Some(Self::Progress),
+            0x10 => Some(Self::Subscribe),
+            0x11 => Some(Self::Event),
+            0x12 => Some(Self::ApprovalReq),
+            0x13 => Some(Self::ApprovalResp),
             _ => None,
         }
     }
@@ -103,6 +122,8 @@ pub enum ErrorCode {
     ScopeDenied = 17,
     LeaseExpired = 18,
     JobNotFound = 19,
+    ApprovalDenied = 20,
+    ApprovalRequired = 21,
 }
 
 impl ErrorCode {
@@ -127,6 +148,8 @@ impl ErrorCode {
             17 => Some(Self::ScopeDenied),
             18 => Some(Self::LeaseExpired),
             19 => Some(Self::JobNotFound),
+            20 => Some(Self::ApprovalDenied),
+            21 => Some(Self::ApprovalRequired),
             _ => None,
         }
     }
@@ -725,6 +748,17 @@ mod tests {
         let _ = WindowUpdatePayload::decode(buf);
         let _ = ResumePayload::decode(buf);
         let _ = SlabDescriptor::decode(buf);
+        let _ = CapIndexPayload::decode_canon(buf);
+        let _ = CapSchemaResponse::decode_canon(buf);
+        let _ = ExecRequest::decode_canon(buf);
+        let _ = ExecDagRequest::decode_canon(buf);
+        let _ = ResultPayload::decode_canon(buf);
+        let _ = TypedResultPayload::decode_canon(buf);
+        let _ = ProgressPayload::decode_canon(buf);
+        let _ = SubscribePayload::decode_canon(buf);
+        let _ = EventPayload::decode_canon(buf);
+        let _ = ApprovalReqPayload::decode_canon(buf);
+        let _ = ApprovalRespPayload::decode_canon(buf);
         if buf.len() >= HEADER_SIZE {
             let mut raw = [0u8; HEADER_SIZE];
             raw.copy_from_slice(&buf[..HEADER_SIZE]);
@@ -768,7 +802,7 @@ mod tests {
                 assert_eq!(l as u8, v);
             }
         }
-        assert_eq!((1u8..=0x0E).filter_map(Opcode::from_u8).count(), 14);
+        assert_eq!((1u8..=0x13).filter_map(Opcode::from_u8).count(), 19);
         assert_eq!((0u8..=3).filter_map(Lane::from_u8).count(), 4);
         let mut known = 0;
         for v in 0u16..=64 {
@@ -778,7 +812,7 @@ mod tests {
                 known += 1;
             }
         }
-        assert!(known >= 13);
+        assert_eq!(known, 21);
         assert_eq!(Opcode::from_u8(0), None);
         assert_eq!(Lane::from_u8(4), None);
         assert_eq!(ErrorCode::from_u16(0), None);
@@ -950,6 +984,126 @@ mod tests {
             flags::SLAB & (flags::E2EE | flags::END_STREAM | flags::BATCH_DAG),
             0
         );
+    }
+
+    #[test]
+    fn zep_canon_and_v4_opcodes_roundtrip_and_reject_trailing_bytes() {
+        let e = sample_exec();
+        let ec = e.encode_canon();
+        assert_eq!(ExecRequest::decode_canon(&ec).unwrap(), e);
+        let mut with_trail = ec.clone();
+        with_trail.push(0x00);
+        assert_eq!(
+            ExecRequest::decode_canon(&with_trail),
+            Err(ErrorCode::DecodeError)
+        );
+
+        let idx = sample_index();
+        assert_eq!(
+            CapIndexPayload::decode_canon(&idx.encode_canon()).unwrap(),
+            idx
+        );
+        let dag = sample_dag();
+        assert_eq!(
+            ExecDagRequest::decode_canon(&dag.encode_canon()).unwrap(),
+            dag
+        );
+
+        let schema = CapSchemaResponse {
+            cap_id: 3,
+            schema_blake3: [0x22; 32],
+            schema_bytes: br#"{"type":"object"}"#.to_vec(),
+        };
+        assert_eq!(
+            CapSchemaResponse::decode_canon(&schema.encode_canon()).unwrap(),
+            schema
+        );
+
+        let raw_res = ResultPayload {
+            status: 0,
+            body: b"ok".to_vec(),
+        };
+        assert_eq!(
+            ResultPayload::decode_canon(&raw_res.encode_canon()).unwrap(),
+            raw_res
+        );
+
+        // Multimodal TypedResultPayload (text + PNG + sealed slab descriptor)
+        let slab_desc = SlabDescriptor::for_bytes(b"big-image-bytes");
+        let typed = TypedResultPayload {
+            status: 0,
+            parts: vec![
+                ContentPart::text("caption"),
+                ContentPart::binary(MediaType::ImagePng, vec![0x89, b'P', b'N', b'G']),
+                ContentPart::from_slab(MediaType::Pdf, &slab_desc),
+            ],
+        };
+        let typed_enc = typed.encode_canon();
+        assert_eq!(TypedResultPayload::decode_canon(&typed_enc).unwrap(), typed);
+        assert_eq!(MediaType::ImagePng.mime_str(), "image/png");
+        assert_eq!(
+            MediaType::ArrowIpc.mime_str(),
+            "application/vnd.apache.arrow.ipc"
+        );
+
+        // New v4 opcodes: PROGRESS, SUBSCRIBE, EVENT, APPROVAL_REQ, APPROVAL_RESP
+        let prog = ProgressPayload {
+            stream_id: 9,
+            completed: 42,
+            total: 100,
+            stage: "compiling".into(),
+        };
+        assert_eq!(
+            ProgressPayload::decode_canon(&prog.encode_canon()).unwrap(),
+            prog
+        );
+
+        let sub = SubscribePayload {
+            sub_id: 7,
+            unsubscribe: false,
+            uri: "file:///workspace/src".into(),
+        };
+        assert_eq!(
+            SubscribePayload::decode_canon(&sub.encode_canon()).unwrap(),
+            sub
+        );
+
+        let ev = EventPayload {
+            sub_id: 7,
+            revision: 3,
+            media_type: MediaType::Json,
+            uri: "file:///workspace/src/main.rs".into(),
+            data: br#"{"changed":true}"#.to_vec(),
+        };
+        assert_eq!(EventPayload::decode_canon(&ev.encode_canon()).unwrap(), ev);
+
+        let areq = ApprovalReqPayload {
+            approval_id: 99,
+            cap_id: 8,
+            args_blake3: schema_hash(b"git push origin main"),
+            summary: "Push commits to origin/main".into(),
+        };
+        assert_eq!(
+            ApprovalReqPayload::decode_canon(&areq.encode_canon()).unwrap(),
+            areq
+        );
+
+        let aresp = ApprovalRespPayload {
+            approval_id: 99,
+            approved: true,
+            expires_at_unix: 1_900_000_000,
+            approver_pubkey: [0x33; 32],
+            signature: [0x44; 64],
+        };
+        let aresp_enc = aresp.encode_canon();
+        assert_eq!(aresp_enc.len(), ApprovalRespPayload::ENCODED_LEN);
+        assert_eq!(
+            ApprovalRespPayload::decode_canon(&aresp_enc).unwrap(),
+            aresp
+        );
+        assert_eq!(CodecKind::from_u8(1), Some(CodecKind::Canon));
+        assert_eq!(CodecKind::from_u8(2), Some(CodecKind::Rkyv));
+        assert_eq!(CodecKind::from_u8(3), None);
     }
 
     // ----- fuzzing (>= 1M random inputs, zero panics) -----

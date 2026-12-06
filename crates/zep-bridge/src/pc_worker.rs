@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use zep_core::CapRegistry;
+use zep_wire::{ContentPart, MediaType, TypedResultPayload};
 
 // Legacy-compatible cap IDs (1..=5) — preserved for all existing callers & tests
 pub const CAP_PING: u32 = 1;
@@ -292,6 +293,22 @@ impl PcNativeWorker {
             return Err("PERSISTENCE_BLOCKED: shell/systemd startup file write blocked".to_owned());
         }
         Ok(full)
+    }
+
+    /// Executes a capability and returns a typed multimodal [`TypedResultPayload`] declaring the
+    /// exact [`MediaType`] (`Utf8Text`, `ImagePng`, `ImageJpeg`, `ImageWebp`, `Pdf`, etc.) so
+    /// native LLM hosts (`zep-llm`) and `zepd` pass images/PDFs directly without guessing or Base64.
+    pub fn execute_typed(&self, cap_id: u32, arg: &[u8]) -> Result<TypedResultPayload, String> {
+        let raw = self.execute(cap_id, arg)?;
+        let media_type = if cap_id == CAP_PC_READ {
+            detect_media_type_from_bytes(&raw)
+        } else {
+            MediaType::Utf8Text
+        };
+        Ok(TypedResultPayload {
+            status: 0,
+            parts: vec![ContentPart::binary(media_type, raw)],
+        })
     }
 
     pub fn execute(&self, cap_id: u32, arg: &[u8]) -> Result<Vec<u8>, String> {
@@ -765,6 +782,24 @@ fn read_capped<R: Read>(mut reader: Option<R>, max: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+fn detect_media_type_from_bytes(bytes: &[u8]) -> MediaType {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        MediaType::ImagePng
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        MediaType::ImageJpeg
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        MediaType::ImageWebp
+    } else if bytes.starts_with(b"%PDF-") {
+        MediaType::Pdf
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        MediaType::AudioWav
+    } else if std::str::from_utf8(bytes).is_ok() {
+        MediaType::Utf8Text
+    } else {
+        MediaType::OctetStream
+    }
 }
 
 fn is_image_ext(p: &Path) -> bool {

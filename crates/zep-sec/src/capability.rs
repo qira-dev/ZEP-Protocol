@@ -37,7 +37,7 @@ impl AuthorityKeypair {
         self.signing.verifying_key().to_bytes()
     }
 
-    fn sign(&self, msg: &[u8]) -> [u8; 64] {
+    pub(crate) fn sign(&self, msg: &[u8]) -> [u8; 64] {
         self.signing.sign(msg).to_bytes()
     }
 }

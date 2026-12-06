@@ -1,0 +1,21 @@
+[package]
+name = "zep-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone ZEP v4 daemon (zepd) serving /.well-known/zep.json, QUIC 0-RTT, WSS, and local service discovery"
+
+[[bin]]
+name = "zepd"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.5"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+zep-bridge = { path = "../zep-bridge" }
+zep-core = { path = "../zep-core" }
+zep-net = { path = "../zep-net" }
+zep-sec = { path = "../zep-sec" }
+zep-wire = { path = "../zep-wire" }

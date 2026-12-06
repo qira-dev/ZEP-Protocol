@@ -36,11 +36,40 @@ jobs:
       - name: Run Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Workspace Unit & Integration Tests
+      - name: Run Workspace Unit, Golden Vector & Integration Tests
         run: cargo test --workspace --locked
 
-      - name: Build Release CLI (zep)
-        run: cargo build --release --locked -p zep-cli
+      - name: Build Release Binaries (zep, zepd, libzep)
+        run: cargo build --release --locked -p zep-cli -p zep-daemon -p zep-ffi
+
+      - name: Run 16-Point Normative Conformance Suite (Unix)
+        if: runner.os != 'Windows'
+        run: ./target/release/zep conformance
+
+      - name: Run 16-Point Normative Conformance Suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\target\release\zep.exe conformance
 
       - name: Run Live Cross-Process Security & Resilience Suite
         run: cargo run --release --locked -p zep-bench -- --sec-only
+
+      - name: Verify Python SDK & Native libzep FFI (Unix)
+        if: runner.os != 'Windows'
+        run: ZEP_REQUIRE_FFI=1 python3 -m unittest discover -s sdks/python/tests -v
+
+      - name: Verify Python SDK & Native libzep FFI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:ZEP_REQUIRE_FFI = "1"
+          python -m unittest discover -s sdks/python/tests -v
+
+      - name: Verify TypeScript / Node.js SDK
+        run: node --test sdks/typescript/test/sdk.test.mjs
+
+      - name: Verify C11 libzep FFI Smoke Test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -I crates/zep-ffi/include crates/zep-ffi/examples/smoke.c -L target/release -lzep -Wl,-rpath,'$ORIGIN' -o target/release/zep_c_smoke
+          ./target/release/zep_c_smoke

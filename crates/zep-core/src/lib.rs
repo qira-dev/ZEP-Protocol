@@ -2,10 +2,12 @@
 
 pub mod dag;
 pub mod flow;
+pub mod pubsub;
 pub mod wal;
 
 pub use dag::{DagRunner, DEFAULT_MAX_DAG_OUTPUT_BYTES, MAX_DAG_STEPS};
 pub use flow::{FlowController, PriorityScheduler, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW};
+pub use pubsub::{SubscriptionBroker, MAX_SUBSCRIPTIONS_PER_SESSION};
 pub use wal::{JobMeta, JobWal, ResumeChunk};
 
 use std::collections::HashMap;
@@ -86,7 +88,12 @@ impl SessionFsm {
                 | Opcode::Cancel
                 | Opcode::WindowUpdate
                 | Opcode::Heartbeat
-                | Opcode::Resume,
+                | Opcode::Resume
+                | Opcode::Progress
+                | Opcode::Subscribe
+                | Opcode::Event
+                | Opcode::ApprovalReq
+                | Opcode::ApprovalResp,
             ) => SessionState::Ready,
             (SessionState::Ready, Opcode::Close) => SessionState::Draining,
             (SessionState::Draining, Opcode::Close) => SessionState::Closed,
@@ -219,6 +226,11 @@ mod tests {
             Opcode::Resume,
             Opcode::Error,
             Opcode::Close,
+            Opcode::Progress,
+            Opcode::Subscribe,
+            Opcode::Event,
+            Opcode::ApprovalReq,
+            Opcode::ApprovalResp,
         ];
 
         // Init: only Hello (and Error -> Closed) allowed

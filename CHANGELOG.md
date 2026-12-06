@@ -2,6 +2,28 @@
 
 All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in this file.
 
+## [4.0.0] — 2026-12-06
+
+### Added & Upgraded (Complete Standalone MCP & UTCP Replacement — Stages v4.1–v4.4)
+- **Stage v4.1 — Language-Neutral Wire, Multimodal Types, Approvals, Pub/Sub & Universal OS SHM:**
+  - **`ZEP-Canon` Cross-Language Codec (`zep-wire`):** Added `flags::CODEC_CANON (0x40)` and deterministic little-endian binary encoders/decoders across all core & v4 payloads (`CapIndexPayload`, `CapSchemaResponse`, `ExecRequest`, `ExecDagRequest`, `ResultPayload`, `TypedResultPayload`, `ProgressPayload`, `SubscribePayload`, `EventPayload`, `ApprovalReqPayload`, `ApprovalRespPayload`) plus 1.2M fuzz coverage.
+  - **5 New Opcodes & Multimodal `MediaType`:** Added `PROGRESS (0x0F)`, `SUBSCRIBE (0x10)`, `EVENT (0x11)`, `APPROVAL_REQ (0x12)`, `APPROVAL_RESP (0x13)`, `ErrorCode::ApprovalDenied (20)`, `ErrorCode::ApprovalRequired (21)`, and typed `MediaType` (`UTF-8`, `JSON`, `PNG`, `JPEG`, `WEBP`, `PDF`, `WAV`, `OctetStream`, `ArrowIpc`, `MarkdownSkill`) with magic-byte detection in `PcNativeWorker::execute_typed`.
+  - **Cryptographic Human-in-the-Loop Approval (`zep-sec`):** Added Ed25519 `sign_approval` / `verify_approval` binding `(approval_id, cap_id, args_blake3, approved, expires_at_unix)`.
+  - **Live Resource Pub/Sub (`zep-core`):** Added `SubscriptionBroker` supporting exact, prefix (`/*`), and wildcard (`*`) subscriptions with monotonic revisions and updated the exhaustive 19-opcode `SessionFsm`.
+  - **Universal Unix SHM & Minimal BSD/Alpine Shell Fallback (`zep-shm`, `zep-bridge`):** Added cross-Unix `PosixShmSegment` (`shm_open` + `ftruncate` + `mmap` respecting macOS 31-byte `PSHMNAMLEN`) and automatic `bash` → `/bin/sh -c` fallback.
+- **Stage v4.2 — Zero-MCP Direct LLM Drivers (`zep-llm`):**
+  - Built `#![forbid(unsafe_code)]` direct HTTPS/HTTP LLM drivers for **Gemini**, **Anthropic Claude**, **OpenAI**, and **Ollama/vLLM** (`LiveProviderDriver` over `tokio-rustls` + `webpki-roots`).
+  - Added `ProviderProjection` with automatic Direct-vs-Progressive disclosure (`>85%` token savings at 50 tools) and native multimodal mapping (`inlineData`, `image`/`document`, `image_url`).
+  - Built `ZepAgentLoop` with mandatory `BLAKE3` pinning and Ed25519 Human-in-the-Loop approval gating on sensitive PC capabilities.
+- **Stage v4.3 — Standalone Multi-Transport Daemon (`zepd`) & Standard Discovery (`zep-net`, `zep-daemon`):**
+  - Added `GET /.well-known/zep.json` (`ZepDiscoveryManifest`), local zero-config registry (`$XDG_RUNTIME_DIR/zep/services.d/*.json`), and `POST /zep/token` grant-to-`zep-cap` exchange.
+  - Built `zepd` serving HTTP discovery, `zep+quic://` (TLS 1.3 + 0-RTT), and `zep+wss://` concurrently with full E2EE, `EXEC_DAG`, Pub/Sub, and cryptographic Approval enforcement.
+- **Stage v4.4 — Polyglot SDKs, C-ABI (`libzep`), Golden Vectors & 16-Point Conformance CLI:**
+  - Committed **13 normative Golden Binary Test Vectors** (`spec/vectors/*.bin`) verified byte-for-byte in **Rust**, **Python**, **TypeScript/Node.js**, and **C11**.
+  - Added `crates/zep-ffi` (`libzep.{so,dylib}` / `zep.dll` + `include/zep.h` + `examples/smoke.c`).
+  - Added official zero-dependency **Python SDK** (`sdks/python/` — pure `ZEP-Canon` + `ctypes` `libzep` bindings) and **TypeScript/Node.js SDK** (`sdks/typescript/` — ES module + `.d.ts` + `/.well-known/zep.json` discovery client).
+  - Upgraded `zep` CLI with `conformance` (16/16 live normative checks), `daemon`, `discover`, `call`, and `chat`.
+
 ## [3.1.0] — 2026-12-06
 
 ### Added & Upgraded (Complete 6-Phase Roadmap Alignment)

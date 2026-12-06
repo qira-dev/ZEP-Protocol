@@ -18,12 +18,15 @@ jobs:
           - os: ubuntu-latest
             artifact: zep-linux-x86_64
             archive: tar.gz
+            libname: libzep.so
           - os: macos-latest
             artifact: zep-macos-aarch64
             archive: tar.gz
+            libname: libzep.dylib
           - os: windows-latest
             artifact: zep-windows-x86_64
             archive: zip
+            libname: zep.dll
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -38,20 +41,35 @@ jobs:
       - name: Run tests before packaging
         run: cargo test --workspace --locked
 
-      - name: Build release CLI
-        run: cargo build --release --locked -p zep-cli
+      - name: Build release artifacts (zep, zepd, libzep)
+        run: cargo build --release --locked -p zep-cli -p zep-daemon -p zep-ffi
+
+      - name: Verify 16-Point Conformance (Unix)
+        if: runner.os != 'Windows'
+        run: ./target/release/zep conformance
+
+      - name: Verify 16-Point Conformance (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\target\release\zep.exe conformance
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          tar -czf ${{ matrix.artifact }}.tar.gz -C target/release zep
+          mkdir -p dist/include
+          cp target/release/zep target/release/zepd target/release/${{ matrix.libname }} dist/
+          cp crates/zep-ffi/include/zep.h dist/include/
+          tar -czf ${{ matrix.artifact }}.tar.gz -C dist .
           shasum -a 256 ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path target/release/zep.exe -DestinationPath ${{ matrix.artifact }}.zip
+          New-Item -ItemType Directory -Force -Path dist/include | Out-Null
+          Copy-Item target/release/zep.exe, target/release/zepd.exe, target/release/${{ matrix.libname }} -Destination dist/
+          Copy-Item crates/zep-ffi/include/zep.h -Destination dist/include/
+          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.artifact }}.zip
           (Get-FileHash ${{ matrix.artifact }}.zip -Algorithm SHA256).Hash + "  ${{ matrix.artifact }}.zip" | Out-File -Encoding ascii ${{ matrix.artifact }}.zip.sha256
 
       - name: Publish Release Assets

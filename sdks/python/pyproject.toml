@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zep-protocol"
+version = "4.0.0"
+description = "Official Python SDK for ZEP v4.0 (Zero-copy Execution Protocol): pure-Python ZEP-Canon wire codec + native libzep C-ABI bindings"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["zep_protocol*"]

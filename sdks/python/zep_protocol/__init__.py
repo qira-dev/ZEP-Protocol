@@ -37,6 +37,7 @@ from .canon import (
     exchange_token,
 )
 from .ffi import ZepFfiError, ZepLib, ZepNativeWorker, ZepRemoteClient, find_libzep
+from .tools import ZepToolMeta, ZepToolRegistry, zep_tool
 
 __all__ = [
     "MAGIC",
@@ -76,4 +77,7 @@ __all__ = [
     "ZepLib",
     "ZepNativeWorker",
     "ZepRemoteClient",
+    "ZepToolMeta",
+    "ZepToolRegistry",
+    "zep_tool",
 ]

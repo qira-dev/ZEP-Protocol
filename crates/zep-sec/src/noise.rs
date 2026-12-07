@@ -357,6 +357,58 @@ impl NoiseHandshake {
         }
     }
 
+    /// Starts a post-quantum hybrid `Noise_IK` initiator handshake combining classical X25519
+    /// with a 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768) mixed into both the
+    /// Noise chaining key and transcript hash (`HybridX25519MlKem768ChaChaPolyBlake3`).
+    pub fn new_hybrid_ik_initiator(
+        local_static: StaticKeypair,
+        remote_static_pub: [u8; 32],
+        pq_shared_secret: &[u8; 32],
+        prologue: &[u8],
+    ) -> Self {
+        let mut sym = SymmetricState::initialize(b"Noise_IKpsk0_25519+MLKEM768_ChaChaPoly_BLAKE3");
+        sym.mix_hash(prologue);
+        sym.mix_hash(&[zep_wire::CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3 as u8]);
+        sym.mix_key(pq_shared_secret);
+        sym.mix_hash(pq_shared_secret);
+        sym.mix_hash(&remote_static_pub); // Pre-message: <- s
+        Self {
+            pattern: NoisePattern::IK,
+            role: NoiseRole::Initiator,
+            step: 0,
+            symmetric: sym,
+            local_static,
+            local_ephemeral: None,
+            remote_static: Some(remote_static_pub),
+            remote_ephemeral: None,
+        }
+    }
+
+    /// Starts a post-quantum hybrid `Noise_IK` responder handshake combining classical X25519
+    /// with a 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768).
+    pub fn new_hybrid_ik_responder(
+        local_static: StaticKeypair,
+        pq_shared_secret: &[u8; 32],
+        prologue: &[u8],
+    ) -> Self {
+        let mut sym = SymmetricState::initialize(b"Noise_IKpsk0_25519+MLKEM768_ChaChaPoly_BLAKE3");
+        sym.mix_hash(prologue);
+        sym.mix_hash(&[zep_wire::CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3 as u8]);
+        sym.mix_key(pq_shared_secret);
+        sym.mix_hash(pq_shared_secret);
+        sym.mix_hash(&local_static.public_bytes()); // Pre-message: <- s
+        Self {
+            pattern: NoisePattern::IK,
+            role: NoiseRole::Responder,
+            step: 0,
+            symmetric: sym,
+            local_static,
+            local_ephemeral: None,
+            remote_static: None,
+            remote_ephemeral: None,
+        }
+    }
+
     /// Starts a `Noise_XX` initiator handshake (first-contact mutual auth).
     pub fn new_xx_initiator(local_static: StaticKeypair, prologue: &[u8]) -> Self {
         let mut sym = SymmetricState::initialize(NOISE_XX_PROTOCOL_NAME);
@@ -1111,5 +1163,46 @@ mod tests {
             c_sess.seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, 99, 1, b"stale"),
             Err(SecError::InvalidFrameMeta(_))
         ));
+    }
+
+    #[test]
+    fn hybrid_pq_ik_handshake_succeeds_and_rejects_mismatched_pq_secret() {
+        let server_s = StaticKeypair::generate();
+        let client_s = StaticKeypair::generate();
+        let pq_secret = [0x5Au8; 32];
+
+        // 1. Matching PQ shared secret -> full handshake & E2EE frame round-trip succeeds
+        let mut init = NoiseHandshake::new_hybrid_ik_initiator(
+            client_s.clone(),
+            server_s.public_bytes(),
+            &pq_secret,
+            b"ZEP/5.0",
+        );
+        let mut resp =
+            NoiseHandshake::new_hybrid_ik_responder(server_s.clone(), &pq_secret, b"ZEP/5.0");
+        let m1 = init.write_message(b"pq-hello").unwrap();
+        assert_eq!(resp.read_message(&m1).unwrap(), b"pq-hello");
+        let m2 = resp.write_message(b"pq-ack").unwrap();
+        assert_eq!(init.read_message(&m2).unwrap(), b"pq-ack");
+
+        let mut c_sess = init.into_transport().unwrap();
+        let mut s_sess = resp.into_transport().unwrap();
+        assert_eq!(c_sess.handshake_hash(), s_sess.handshake_hash());
+        let (h, ct) = c_sess
+            .seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, 1, 1, b"post-quantum-ok")
+            .unwrap();
+        assert_eq!(s_sess.decrypt_frame(&h, &ct).unwrap(), b"post-quantum-ok");
+
+        // 2. Different PQ shared secret -> responder MUST reject msg1 with AeadFailed
+        let wrong_pq = [0xA5u8; 32];
+        let mut init_bad = NoiseHandshake::new_hybrid_ik_initiator(
+            client_s,
+            server_s.public_bytes(),
+            &pq_secret,
+            b"ZEP/5.0",
+        );
+        let mut resp_bad = NoiseHandshake::new_hybrid_ik_responder(server_s, &wrong_pq, b"ZEP/5.0");
+        let m1_bad = init_bad.write_message(b"pq-hello").unwrap();
+        assert_eq!(resp_bad.read_message(&m1_bad), Err(SecError::AeadFailed));
     }
 }

@@ -414,3 +414,21 @@ test("live cross-process zepd discovery and Ed25519 zep-cap token exchange", asy
     await new Promise((resolve) => child.once("exit", resolve));
   }
 });
+
+test("defineZepTool canonicalizes JCS schema and invokes handler", async () => {
+  const { defineZepTool } = await import("../src/index.mjs");
+  const tool = defineZepTool({
+    capId: 42,
+    name: "multiply",
+    tags: "math,read-only",
+    schema: { properties: { b: { type: "number" }, a: { type: "number" } }, type: "object" },
+    handler: ({ a, b }) => a * b,
+  });
+  assert.equal(tool.capId, 42);
+  assert.equal(tool.name, "multiply");
+  assert.equal(
+    tool.schemaJson,
+    '{"properties":{"a":{"type":"number"},"b":{"type":"number"}},"type":"object"}'
+  );
+  assert.equal(tool.invoke({ a: 6, b: 7 }), 42);
+});

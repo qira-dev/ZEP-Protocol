@@ -44,7 +44,7 @@ fn print_usage() {
            zep inspect [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
                        [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep service <render|install|start|stop|uninstall> [--os <linux|macos|windows>] [--root <dir>] [--id <name>] [--policy <file>] [--audit-log <file>] [--print]\n\
-           zep trace --hex <32-byte-header-hex...> | --file <headers.bin>\n\
+           zep trace --hex <32-byte-header-hex...> | --file <headers.bin> | --audit <audit.jsonl>\n\
            zep rotate-keys --keystore <path>\n\
            zep revoke-key --keystore <path>\n\
            zep key-info --keystore <path>\n\
@@ -1066,9 +1066,94 @@ fn trace_header_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn trace_audit_jsonl(content: &str) -> Result<Vec<String>, String> {
+    let mut records = Vec::new();
+    let mut lines_out = Vec::new();
+    for (idx, raw) in content.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("line {}: invalid JSON: {e}", idx + 1))?;
+        let ts_unix_ms = v
+            .get("ts_unix_ms")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("line {}: missing ts_unix_ms", idx + 1))?;
+        let trace_id = v
+            .get("trace_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("line {}: missing trace_id", idx + 1))?
+            .to_owned();
+        let session_id = v
+            .get("session_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("line {}: missing session_id", idx + 1))?;
+        let subject_pubkey_hex = v
+            .get("subject")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("line {}: missing subject", idx + 1))?
+            .to_owned();
+        let cap_id =
+            v.get("cap_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("line {}: missing cap_id", idx + 1))? as u32;
+        let args_blake3_hex = v
+            .get("args_blake3")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("line {}: missing args_blake3", idx + 1))?
+            .to_owned();
+        let decision = v
+            .get("decision")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("line {}: missing decision", idx + 1))?
+            .to_owned();
+        let latency_us = v
+            .get("latency_us")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("line {}: missing latency_us", idx + 1))?;
+        let prev_hash = v
+            .get("prev_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("line {}: missing prev_hash", idx + 1))?
+            .to_owned();
+        let entry_hash = v
+            .get("entry_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("line {}: missing entry_hash", idx + 1))?
+            .to_owned();
+        lines_out.push(format!(
+            "#{idx:04} ts={ts_unix_ms} trace={trace_id} cap={cap_id} decision={decision} latency_us={latency_us} subject={}.. hash={}..",
+            &subject_pubkey_hex[..subject_pubkey_hex.len().min(12)],
+            &entry_hash[..entry_hash.len().min(12)],
+        ));
+        records.push(zep_core::AuditRecord {
+            ts_unix_ms,
+            trace_id,
+            session_id,
+            subject_pubkey_hex,
+            cap_id,
+            args_blake3_hex,
+            decision,
+            latency_us,
+            prev_hash,
+            entry_hash,
+        });
+    }
+    if !zep_core::AuditLogger::verify_chain(&records) {
+        return Err("AUDIT_CHAIN_TAMPERED: BLAKE3 hash chain verification failed".into());
+    }
+    lines_out.push(format!(
+        "VERIFIED {} audit record(s) — BLAKE3 hash chain intact",
+        records.len()
+    ));
+    Ok(lines_out)
+}
+
 fn cmd_trace(args: &[String]) -> Result<(), String> {
     let mut hex: Option<String> = None;
     let mut file: Option<String> = None;
+    let mut audit: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1080,15 +1165,29 @@ fn cmd_trace(args: &[String]) -> Result<(), String> {
                 file = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--audit" if i + 1 < args.len() => {
+                audit = Some(args[i + 1].clone());
+                i += 2;
+            }
             _ => i += 1,
         }
+    }
+    if let Some(a) = audit {
+        let content = fs::read_to_string(&a).map_err(|e| format!("failed to read '{a}': {e}"))?;
+        for line in trace_audit_jsonl(&content)? {
+            println!("{line}");
+        }
+        return Ok(());
     }
     let bytes = if let Some(h) = hex {
         decode_hex_vec(&h).map_err(|e| format!("invalid --hex: {e}"))?
     } else if let Some(f) = file {
         fs::read(&f).map_err(|e| format!("failed to read '{f}': {e}"))?
     } else {
-        return Err("usage: zep trace --hex <64-hex-header...> | --file <headers.bin>".into());
+        return Err(
+            "usage: zep trace --hex <64-hex-header...> | --file <headers.bin> | --audit <audit.jsonl>"
+                .into(),
+        );
     };
     for line in trace_header_lines(&bytes)? {
         println!("{line}");
@@ -1690,5 +1789,42 @@ mod tests {
             1
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_audit_log_verifies_valid_and_detects_tamper() {
+        let mut logger = zep_core::AuditLogger::new(64);
+        let r1 = logger.record(
+            1000,
+            "tr-1",
+            1,
+            "11".repeat(32).as_str(),
+            1,
+            "aa",
+            "allow_ok",
+            50,
+        );
+        let r2 = logger.record(
+            1001,
+            "tr-2",
+            1,
+            "11".repeat(32).as_str(),
+            2,
+            "bb",
+            "deny",
+            12,
+        );
+        let valid_jsonl = format!(
+            "{}\n{}\n",
+            zep_core::AuditLogger::format_jsonl(&r1),
+            zep_core::AuditLogger::format_jsonl(&r2)
+        );
+        let out = trace_audit_jsonl(&valid_jsonl).unwrap();
+        assert_eq!(out.len(), 3);
+        assert!(out[2].contains("VERIFIED 2 audit record(s)"));
+
+        let tampered = valid_jsonl.replace("\"allow_ok\"", "\"deny\"");
+        let err = trace_audit_jsonl(&tampered).unwrap_err();
+        assert!(err.contains("AUDIT_CHAIN_TAMPERED"));
     }
 }

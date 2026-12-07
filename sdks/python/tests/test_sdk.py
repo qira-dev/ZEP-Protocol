@@ -416,6 +416,28 @@ class TestLiveZepdInterop(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_zep_tool_decorator_and_registry(self) -> None:
+        from zep_protocol import ZepToolRegistry, zep_tool
+
+        @zep_tool(
+            42,
+            tags="math,read-only",
+            schema={"properties": {"b": {"type": "integer"}, "a": {"type": "integer"}}, "type": "object"},
+        )
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        self.assertEqual(add.zep_meta.cap_id, 42)
+        self.assertEqual(add.zep_meta.name, "add")
+        # JCS canonicalizes key order deterministically
+        self.assertEqual(
+            add.zep_meta.schema_json,
+            b'{"properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"type":"object"}',
+        )
+        reg = ZepToolRegistry()
+        reg.register(add)
+        self.assertEqual(reg.invoke(42, 7, 5), 12)
+
 
 if __name__ == "__main__":
     unittest.main()

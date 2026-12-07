@@ -261,3 +261,18 @@ export declare function exchangeToken(
   root_authority_pubkey: string;
   noise_static_pubkey: string;
 }>;
+export declare function canonicalizeJson(raw: string | unknown): string;
+export interface ZepToolDefinition<TArgs = unknown, TResult = unknown> {
+  readonly capId: number;
+  readonly name: string;
+  readonly tags: string;
+  readonly schemaJson: string;
+  invoke(args: TArgs): TResult;
+}
+export declare function defineZepTool<TArgs = unknown, TResult = unknown>(spec: {
+  capId: number;
+  name: string;
+  tags?: string;
+  schema?: Record<string, unknown>;
+  handler: (args: TArgs) => TResult;
+}): ZepToolDefinition<TArgs, TResult>;

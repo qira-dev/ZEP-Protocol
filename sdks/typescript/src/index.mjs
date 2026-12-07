@@ -813,3 +813,26 @@ export function canonicalizeJson(raw) {
   const value = typeof raw === "string" ? JSON.parse(raw) : raw;
   return jcsEncode(value);
 }
+
+/**
+ * Ergonomic helper defining a typed ZEP capability with RFC 8785 JCS canonicalized schema.
+ */
+export function defineZepTool({ capId, name, tags = "", schema = { type: "object", properties: {} }, handler }) {
+  if (!Number.isInteger(capId) || capId <= 0) {
+    throw new RangeError("capId must be a positive integer");
+  }
+  if (typeof name !== "string" || name.trim().length === 0) {
+    throw new TypeError("name must be a non-empty string");
+  }
+  if (typeof handler !== "function") {
+    throw new TypeError("handler must be a function");
+  }
+  const schemaJson = canonicalizeJson(schema);
+  return Object.freeze({
+    capId,
+    name,
+    tags,
+    schemaJson,
+    invoke: (args) => handler(args),
+  });
+}

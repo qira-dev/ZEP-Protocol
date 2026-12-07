@@ -17,14 +17,17 @@ pub mod policy;
 use std::fmt;
 use zep_wire::ErrorCode;
 
-pub use approval::{sign_approval, sign_approval_bound, verify_approval, verify_approval_bound};
+pub use approval::{
+    sign_approval, sign_approval_bound, verify_approval, verify_approval_bound, ApprovalBroker,
+    DenyAllApprovalBroker, LocalKeyApprovalBroker,
+};
 
 pub use capability::{
     encode_auth_with_pop, is_safe_path_within, verify_auth_with_pop, verify_auth_with_pop_any,
     verify_domain_message, AttenuationBlock, AuthorityKeypair, CapabilityScope, CapabilityToken,
     RateLimiter, VerifiedCapability,
 };
-pub use keystore::KeyRing;
+pub use keystore::{KeyRing, TrustBundle, TrustedIssuer};
 pub use noise::{
     random_bytes, random_u64, NoiseHandshake, NoisePattern, NoiseRole, NoiseSession, StaticKeypair,
     AEAD_TAG_LEN, DEFAULT_REKEY_FRAMES, DEFAULT_REKEY_SECS,

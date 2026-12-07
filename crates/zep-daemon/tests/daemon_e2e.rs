@@ -1223,3 +1223,91 @@ async fn zepd_enforces_local_policy_and_writes_hash_chained_audit_log() {
     assert!(lines[0].contains("\"entry_hash\":\""));
     assert!(lines[1].contains("\"prev_hash\":\""));
 }
+
+#[tokio::test]
+async fn zepd_supports_trusted_issuers_and_oidc_bearer_grant() {
+    let root = TmpDir::new("federated_oidc");
+    let external_issuer = AuthorityKeypair::generate();
+    let mut cfg = DaemonConfig::local_ephemeral(root.0.clone(), "owner-secret-1");
+    cfg.services_dir = None;
+    cfg.trusted_issuers = vec![external_issuer.public_bytes()];
+    cfg.oidc_bearer_secret = Some("oidc-jwt-verified-token-999".into());
+    let daemon = RunningDaemon::start(cfg).await.unwrap();
+
+    // 1. Discovery manifest advertises both owner_grant and oidc_bearer
+    let methods = &daemon.manifest.auth.as_ref().unwrap().methods;
+    assert!(methods.contains(&"owner_grant".to_owned()));
+    assert!(methods.contains(&"oidc_bearer".to_owned()));
+
+    // 2. Token exchange via oidc_bearer succeeds
+    let oidc_holder = AuthorityKeypair::generate();
+    let tok_resp = zep_net::exchange_token_http(
+        &format!("http://{}", daemon.http_addr),
+        &TokenExchangeRequest {
+            grant_type: "oidc_bearer".into(),
+            credential: "oidc-jwt-verified-token-999".into(),
+            subject_pubkey_hex: hex_encode(&oidc_holder.public_bytes()),
+            requested_caps: vec![zep_bridge::CAP_PING],
+            requested_prefixes: vec![],
+            ttl_secs: Some(300),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let oidc_tok = decode_hex_vec(&tok_resp.token_hex).unwrap();
+    let mut cli1 = zep_net::ZepClient::connect_uri(
+        &format!("zep+quic://{}", daemon.quic_addr),
+        daemon.noise_pubkey,
+        &oidc_holder,
+        &oidc_tok,
+        Some(&daemon.cert.cert_der),
+    )
+    .await
+    .unwrap();
+    let idx = cli1.cap_index().await.unwrap();
+    let ping_pin = idx.entries[0].schema_blake3;
+    let res1 = cli1
+        .exec(zep_bridge::CAP_PING, ping_pin, Vec::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(res1.body, b"pong");
+    cli1.close().await.unwrap();
+
+    // 3. Offline token minted by federated external_issuer is accepted directly
+    let fed_holder = AuthorityKeypair::generate();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let fed_tok = CapabilityToken::mint(
+        &external_issuer,
+        fed_holder.public_bytes(),
+        zep_sec::CapabilityScope {
+            cap_ids: vec![zep_bridge::CAP_PING],
+            path_prefixes: vec![],
+            max_timeout_ms: 5_000,
+            max_rate_per_sec: 100,
+            expires_at_unix: now + 300,
+            delegatable: false,
+        },
+    )
+    .encode();
+    let mut cli2 = zep_net::ZepClient::connect_uri(
+        &format!("zep+quic://{}", daemon.quic_addr),
+        daemon.noise_pubkey,
+        &fed_holder,
+        &fed_tok,
+        Some(&daemon.cert.cert_der),
+    )
+    .await
+    .unwrap();
+    let res2 = cli2
+        .exec(zep_bridge::CAP_PING, ping_pin, Vec::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(res2.body, b"pong");
+    cli2.close().await.unwrap();
+
+    daemon.shutdown().await;
+}

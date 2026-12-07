@@ -126,6 +126,97 @@ pub fn verify_approval(
     )
 }
 
+/// Pluggable out-of-band human-in-the-loop approval broker (CLI prompt, WebAuthn, Slack/mobile
+/// push, or local owner signing key).
+pub trait ApprovalBroker: Send + Sync {
+    fn decide(
+        &self,
+        req: &ApprovalReqPayload,
+        server_id: &str,
+        handshake_hash: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<ApprovalRespPayload, SecError>;
+}
+
+/// Local owner-key approval broker that signs `approved = true` for permitted capability IDs
+/// (or all capabilities when `allow_caps` is `None`), and `approved = false` otherwise.
+pub struct LocalKeyApprovalBroker {
+    owner_key: AuthorityKeypair,
+    ttl_secs: u64,
+    allow_caps: Option<Vec<u32>>,
+}
+
+impl LocalKeyApprovalBroker {
+    pub fn new(owner_key: AuthorityKeypair, ttl_secs: u64, allow_caps: Option<Vec<u32>>) -> Self {
+        Self {
+            owner_key,
+            ttl_secs: ttl_secs.max(1),
+            allow_caps,
+        }
+    }
+
+    pub fn owner_pubkey(&self) -> [u8; 32] {
+        self.owner_key.public_bytes()
+    }
+}
+
+impl ApprovalBroker for LocalKeyApprovalBroker {
+    fn decide(
+        &self,
+        req: &ApprovalReqPayload,
+        server_id: &str,
+        handshake_hash: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<ApprovalRespPayload, SecError> {
+        let approved = match &self.allow_caps {
+            Some(caps) => caps.contains(&req.cap_id),
+            None => true,
+        };
+        Ok(sign_approval_bound(
+            &self.owner_key,
+            req,
+            server_id,
+            handshake_hash,
+            approved,
+            now_unix.saturating_add(self.ttl_secs),
+        ))
+    }
+}
+
+/// Fail-closed approval broker that cryptographically signs `approved = false` for every request.
+pub struct DenyAllApprovalBroker {
+    owner_key: AuthorityKeypair,
+    ttl_secs: u64,
+}
+
+impl DenyAllApprovalBroker {
+    pub fn new(owner_key: AuthorityKeypair, ttl_secs: u64) -> Self {
+        Self {
+            owner_key,
+            ttl_secs: ttl_secs.max(1),
+        }
+    }
+}
+
+impl ApprovalBroker for DenyAllApprovalBroker {
+    fn decide(
+        &self,
+        req: &ApprovalReqPayload,
+        server_id: &str,
+        handshake_hash: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<ApprovalRespPayload, SecError> {
+        Ok(sign_approval_bound(
+            &self.owner_key,
+            req,
+            server_id,
+            handshake_hash,
+            false,
+            now_unix.saturating_add(self.ttl_secs),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +333,72 @@ mod tests {
                 expires_at: 2_000_000_000,
                 now: 2_000_000_001,
             })
+        );
+    }
+
+    #[test]
+    fn approval_brokers_sign_allow_and_deny_decisions() {
+        let owner = AuthorityKeypair::generate();
+        let owner_pub = owner.public_bytes();
+        let broker = LocalKeyApprovalBroker::new(owner.clone(), 120, Some(vec![6]));
+        let deny_broker = DenyAllApprovalBroker::new(owner, 120);
+        let hs = [0x42; 32];
+
+        let req_allowed = ApprovalReqPayload {
+            approval_id: 1,
+            cap_id: 6,
+            args_blake3: schema_hash(b"write foo"),
+            summary: "write foo".into(),
+        };
+        let resp_ok = broker
+            .decide(&req_allowed, "srv", &hs, 1_900_000_000)
+            .unwrap();
+        assert_eq!(
+            verify_approval_bound(
+                &resp_ok,
+                &req_allowed,
+                &owner_pub,
+                "srv",
+                &hs,
+                1_900_000_010
+            ),
+            Ok(true)
+        );
+
+        let req_blocked = ApprovalReqPayload {
+            approval_id: 2,
+            cap_id: 8,
+            args_blake3: schema_hash(b"rm -rf"),
+            summary: "shell".into(),
+        };
+        let resp_no = broker
+            .decide(&req_blocked, "srv", &hs, 1_900_000_000)
+            .unwrap();
+        assert_eq!(
+            verify_approval_bound(
+                &resp_no,
+                &req_blocked,
+                &owner_pub,
+                "srv",
+                &hs,
+                1_900_000_010
+            ),
+            Ok(false)
+        );
+
+        let resp_deny_all = deny_broker
+            .decide(&req_allowed, "srv", &hs, 1_900_000_000)
+            .unwrap();
+        assert_eq!(
+            verify_approval_bound(
+                &resp_deny_all,
+                &req_allowed,
+                &owner_pub,
+                "srv",
+                &hs,
+                1_900_000_010
+            ),
+            Ok(false)
         );
     }
 }

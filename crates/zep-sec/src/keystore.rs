@@ -7,12 +7,16 @@
 
 use crate::capability::{AuthorityKeypair, CapabilityToken, VerifiedCapability};
 use crate::{random_bytes, SecError};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
 
 pub const KEYRING_MAGIC: &str = "ZEP-KEYRING-V1";
+pub const KEYRING_ENC_MAGIC: &str = "ZEP-KEYRING-ENC-V1";
+const KEYRING_KDF_ROUNDS: u32 = 100_000;
 
 /// Active + optional previous root authority keys.
 pub struct KeyRing {
@@ -178,6 +182,286 @@ impl KeyRing {
         };
         Ok(Self::from_seeds(*active, previous.map(|p| *p)))
     }
+
+    /// Atomically writes a passphrase-encrypted keyring (`ZEP-KEYRING-ENC-V1`) using stretched
+    /// salted BLAKE3 KDF + ChaCha20-Poly1305 AEAD with `0600` permissions.
+    pub fn save_encrypted(&self, path: &Path, passphrase: &str) -> io::Result<()> {
+        if passphrase.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "passphrase must not be empty",
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        random_bytes(&mut salt);
+        random_bytes(&mut nonce_bytes);
+
+        let key = Zeroizing::new(derive_keyring_key(passphrase, &salt));
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+
+        // Plaintext: 1 byte has_prev + 32 bytes active + optional 32 bytes previous
+        let mut pt = Zeroizing::new(Vec::with_capacity(65));
+        if let Some(prev) = &self.previous {
+            pt.push(1);
+            pt.extend_from_slice(&self.active.to_secret_bytes());
+            pt.extend_from_slice(&prev.to_secret_bytes());
+        } else {
+            pt.push(0);
+            pt.extend_from_slice(&self.active.to_secret_bytes());
+        }
+
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: pt.as_slice(),
+                    aad: KEYRING_ENC_MAGIC.as_bytes(),
+                },
+            )
+            .map_err(|_| io::Error::other("keyring encryption failed"))?;
+
+        let mut suffix = [0u8; 8];
+        random_bytes(&mut suffix);
+        let tmp = path.with_extension(format!("tmp-{}", hex(&suffix)));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        let body = format!(
+            "{KEYRING_ENC_MAGIC}\nsalt={}\nnonce={}\nciphertext={}\n",
+            hex(&salt),
+            hex(&nonce_bytes),
+            hex(&ct),
+        );
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+
+        #[cfg(windows)]
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
+    /// Loads and decrypts a `ZEP-KEYRING-ENC-V1` file using `passphrase`.
+    pub fn load_encrypted(path: &Path, passphrase: &str) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "keyring path must not be a symlink",
+                ));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "keyring file must be mode 0600",
+                ));
+            }
+        }
+
+        let raw = fs::read_to_string(path)?;
+        let mut lines = raw.lines();
+        if lines.next() != Some(KEYRING_ENC_MAGIC) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid encrypted keyring magic",
+            ));
+        }
+        let salt_hex = lines
+            .next()
+            .and_then(|l| l.strip_prefix("salt="))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing salt"))?;
+        let nonce_hex = lines
+            .next()
+            .and_then(|l| l.strip_prefix("nonce="))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing nonce"))?;
+        let ct_hex = lines
+            .next()
+            .and_then(|l| l.strip_prefix("ciphertext="))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing ciphertext"))?;
+        if lines.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing encrypted keyring data",
+            ));
+        }
+
+        let salt_vec = decode_hex_vec(salt_hex)?;
+        let nonce_vec = decode_hex_vec(nonce_hex)?;
+        let ct = decode_hex_vec(ct_hex)?;
+        if salt_vec.len() != 16 || nonce_vec.len() != 12 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid salt or nonce length",
+            ));
+        }
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_vec);
+
+        let key = Zeroizing::new(derive_keyring_key(passphrase, &salt));
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let pt = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_vec),
+                    Payload {
+                        msg: ct.as_slice(),
+                        aad: KEYRING_ENC_MAGIC.as_bytes(),
+                    },
+                )
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "decryption failed (wrong passphrase or tampered keyring)",
+                    )
+                })?,
+        );
+
+        match pt.first().copied() {
+            Some(0) if pt.len() == 33 => {
+                let mut active = Zeroizing::new([0u8; 32]);
+                active.copy_from_slice(&pt[1..33]);
+                Ok(Self::from_seeds(*active, None))
+            }
+            Some(1) if pt.len() == 65 => {
+                let mut active = Zeroizing::new([0u8; 32]);
+                let mut prev = Zeroizing::new([0u8; 32]);
+                active.copy_from_slice(&pt[1..33]);
+                prev.copy_from_slice(&pt[33..65]);
+                Ok(Self::from_seeds(*active, Some(*prev)))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt decrypted keyring payload",
+            )),
+        }
+    }
+}
+
+/// Trusted root issuer entry inside a multi-issuer [`TrustBundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedIssuer {
+    pub pubkey: [u8; 32],
+    pub label: String,
+    /// Optional capability ceiling: if `Some`, tokens issued by this root may only grant
+    /// capabilities inside this allowlist.
+    pub allowed_caps: Option<Vec<u32>>,
+}
+
+/// Multi-issuer trust bundle for federated enterprise ZEP deployments.
+#[derive(Debug, Clone, Default)]
+pub struct TrustBundle {
+    issuers: Vec<TrustedIssuer>,
+}
+
+impl TrustBundle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_issuer(
+        &mut self,
+        pubkey: [u8; 32],
+        label: impl Into<String>,
+        allowed_caps: Option<Vec<u32>>,
+    ) {
+        self.issuers.retain(|i| i.pubkey != pubkey);
+        self.issuers.push(TrustedIssuer {
+            pubkey,
+            label: label.into(),
+            allowed_caps,
+        });
+    }
+
+    pub fn remove_issuer(&mut self, pubkey: &[u8; 32]) -> bool {
+        let before = self.issuers.len();
+        self.issuers.retain(|i| &i.pubkey != pubkey);
+        self.issuers.len() != before
+    }
+
+    pub fn trusted_pubkeys(&self) -> Vec<[u8; 32]> {
+        self.issuers.iter().map(|i| i.pubkey).collect()
+    }
+
+    pub fn issuers(&self) -> &[TrustedIssuer] {
+        &self.issuers
+    }
+
+    /// Verifies `token` against all issuers in the bundle and enforces the matched issuer's
+    /// optional capability ceiling.
+    pub fn verify_token(
+        &self,
+        token: &CapabilityToken,
+        now_unix: u64,
+    ) -> Result<VerifiedCapability, SecError> {
+        let issuer = self
+            .issuers
+            .iter()
+            .find(|i| i.pubkey == token.issuer_pubkey)
+            .ok_or(SecError::UntrustedIssuer)?;
+        let verified = token.verify_chain(&issuer.pubkey, now_unix)?;
+        if let Some(ceiling) = &issuer.allowed_caps {
+            for &cap in &verified.effective_scope.cap_ids {
+                if !ceiling.contains(&cap) {
+                    return Err(SecError::CapNotPermitted(cap));
+                }
+            }
+        }
+        Ok(verified)
+    }
+}
+
+fn derive_keyring_key(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
+    let mut material = Vec::with_capacity(passphrase.len() + salt.len());
+    material.extend_from_slice(salt);
+    material.extend_from_slice(passphrase.as_bytes());
+    let mut state = blake3::derive_key("ZEP-KEYRING-KDF-V1", &material);
+    for round in 0..KEYRING_KDF_ROUNDS {
+        let mut hasher = blake3::Hasher::new_keyed(&state);
+        hasher.update(salt);
+        hasher.update(&round.to_le_bytes());
+        state = *hasher.finalize().as_bytes();
+    }
+    state
+}
+
+fn decode_hex_vec(s: &str) -> io::Result<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "odd hex length"));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -323,5 +607,102 @@ mod tests {
             ring.verify_chain(&token, now),
             Err(SecError::UntrustedIssuer)
         ));
+    }
+
+    #[test]
+    fn encrypted_keyring_roundtrip_and_wrong_passphrase_rejected() {
+        let dir = temp_path("enc");
+        let path = dir.join("keys.enc.zep");
+        let mut ring = KeyRing::generate();
+        let first = ring.active().public_bytes();
+        let second = ring.rotate();
+        ring.save_encrypted(&path, "correct-horse-battery-staple")
+            .unwrap();
+
+        let loaded = KeyRing::load_encrypted(&path, "correct-horse-battery-staple").unwrap();
+        assert_eq!(loaded.trusted_roots(), vec![second, first]);
+
+        let err = KeyRing::load_encrypted(&path, "wrong-passphrase")
+            .err()
+            .expect("wrong passphrase must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trust_bundle_verifies_multi_issuer_and_enforces_cap_ceiling() {
+        use crate::capability::CapabilityScope;
+
+        let root_a = AuthorityKeypair::generate();
+        let root_b = AuthorityKeypair::generate();
+        let untrusted = AuthorityKeypair::generate();
+        let holder = AuthorityKeypair::generate();
+
+        let mut bundle = TrustBundle::new();
+        bundle.add_issuer(root_a.public_bytes(), "org-readonly", Some(vec![1, 2]));
+        bundle.add_issuer(root_b.public_bytes(), "org-admin", None);
+
+        let ok_tok = CapabilityToken::mint(
+            &root_a,
+            holder.public_bytes(),
+            CapabilityScope {
+                cap_ids: vec![1, 2],
+                path_prefixes: vec![],
+                max_timeout_ms: 5_000,
+                max_rate_per_sec: 10,
+                expires_at_unix: 2_000_000_000,
+                delegatable: false,
+            },
+        );
+        assert!(bundle.verify_token(&ok_tok, 1_900_000_000).is_ok());
+
+        let over_ceiling = CapabilityToken::mint(
+            &root_a,
+            holder.public_bytes(),
+            CapabilityScope {
+                cap_ids: vec![1, 8],
+                path_prefixes: vec![],
+                max_timeout_ms: 5_000,
+                max_rate_per_sec: 10,
+                expires_at_unix: 2_000_000_000,
+                delegatable: false,
+            },
+        );
+        assert_eq!(
+            bundle.verify_token(&over_ceiling, 1_900_000_000),
+            Err(SecError::CapNotPermitted(8))
+        );
+
+        let admin_tok = CapabilityToken::mint(
+            &root_b,
+            holder.public_bytes(),
+            CapabilityScope {
+                cap_ids: vec![8],
+                path_prefixes: vec![],
+                max_timeout_ms: 5_000,
+                max_rate_per_sec: 10,
+                expires_at_unix: 2_000_000_000,
+                delegatable: false,
+            },
+        );
+        assert!(bundle.verify_token(&admin_tok, 1_900_000_000).is_ok());
+
+        let rogue_tok = CapabilityToken::mint(
+            &untrusted,
+            holder.public_bytes(),
+            CapabilityScope {
+                cap_ids: vec![1],
+                path_prefixes: vec![],
+                max_timeout_ms: 5_000,
+                max_rate_per_sec: 10,
+                expires_at_unix: 2_000_000_000,
+                delegatable: false,
+            },
+        );
+        assert_eq!(
+            bundle.verify_token(&rogue_tok, 1_900_000_000),
+            Err(SecError::UntrustedIssuer)
+        );
     }
 }

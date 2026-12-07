@@ -157,6 +157,8 @@ async fn main() {
         policy_path,
         audit_log_path,
         quota_limits: None,
+        trusted_issuers: Vec::new(),
+        oidc_bearer_secret: None,
     };
 
     let daemon = match RunningDaemon::start(cfg).await {

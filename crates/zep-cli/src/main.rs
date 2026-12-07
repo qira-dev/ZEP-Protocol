@@ -384,6 +384,8 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         policy_path,
         audit_log_path,
         quota_limits: None,
+        trusted_issuers: Vec::new(),
+        oidc_bearer_secret: None,
     };
 
     let daemon = RunningDaemon::start(cfg)

@@ -97,6 +97,10 @@ pub struct DaemonConfig {
     pub audit_log_path: Option<PathBuf>,
     /// Optional per-`subject_pubkey` multi-tenant resource quotas.
     pub quota_limits: Option<TenantQuotaLimits>,
+    /// Additional federated root issuer Ed25519 public keys trusted by this daemon.
+    pub trusted_issuers: Vec<[u8; 32]>,
+    /// Optional OIDC bearer credential accepted via `grant_type: "oidc_bearer"` on `/zep/token`.
+    pub oidc_bearer_secret: Option<String>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -123,6 +127,11 @@ impl std::fmt::Debug for DaemonConfig {
             .field("policy_path", &self.policy_path)
             .field("audit_log_path", &self.audit_log_path)
             .field("quota_limits", &self.quota_limits)
+            .field("trusted_issuers_count", &self.trusted_issuers.len())
+            .field(
+                "oidc_bearer_secret",
+                &self.oidc_bearer_secret.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -149,6 +158,8 @@ impl DaemonConfig {
             policy_path: None,
             audit_log_path: None,
             quota_limits: None,
+            trusted_issuers: Vec::new(),
+            oidc_bearer_secret: None,
         }
     }
 }
@@ -200,6 +211,7 @@ struct DaemonState {
     root_auth: AuthorityKeypair,
     trusted_roots: Vec<[u8; 32]>,
     owner_grant_hash: [u8; 32],
+    oidc_bearer_hash: Option<[u8; 32]>,
     owner_approval_pubkey: [u8; 32],
     approval_required_caps: Vec<u32>,
     allow_remote_token_exchange: bool,
@@ -271,7 +283,7 @@ impl RunningDaemon {
 
         let worker = PcNativeWorker::new(&cfg.root_dir);
         let noise_kp = StaticKeypair::generate();
-        let (root_auth, trusted_roots) = match &cfg.keystore_path {
+        let (root_auth, mut trusted_roots) = match &cfg.keystore_path {
             Some(path) => {
                 let ring = if path.exists() {
                     zep_sec::KeyRing::load(path)?
@@ -288,6 +300,11 @@ impl RunningDaemon {
                 (key, roots)
             }
         };
+        for extra in &cfg.trusted_issuers {
+            if !trusted_roots.contains(extra) {
+                trusted_roots.push(*extra);
+            }
+        }
         let owner_approval_pubkey = cfg
             .owner_approval_pubkey
             .unwrap_or_else(|| root_auth.public_bytes());
@@ -333,7 +350,17 @@ impl RunningDaemon {
             transports: transports.clone(),
             auth: Some(AuthDiscovery {
                 token_exchange_url: format!("http://{http_addr}{TOKEN_EXCHANGE_PATH}"),
-                methods: vec!["owner_grant".into()],
+                methods: {
+                    let mut m = vec!["owner_grant".into()];
+                    if cfg
+                        .oidc_bearer_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        m.push("oidc_bearer".into());
+                    }
+                    m
+                },
             }),
             capabilities_digest_blake3: cap_digest.clone(),
             signature_hex: None,
@@ -372,12 +399,18 @@ impl RunningDaemon {
         });
 
         let owner_grant_hash = *blake3::hash(cfg.owner_grant_secret.as_bytes()).as_bytes();
+        let oidc_bearer_hash = cfg
+            .oidc_bearer_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| *blake3::hash(s.as_bytes()).as_bytes());
         let state = Arc::new(DaemonState {
             worker,
             noise_kp: noise_kp.clone(),
             root_auth: root_auth.clone(),
             trusted_roots,
             owner_grant_hash,
+            oidc_bearer_hash,
             owner_approval_pubkey,
             approval_required_caps: cfg.approval_required_caps,
             allow_remote_token_exchange: cfg.allow_remote_token_exchange,
@@ -717,9 +750,15 @@ async fn handle_http_request(
                 match serde_json::from_slice::<TokenExchangeRequest>(&body) {
                     Ok(req) => {
                         let got_hash = *blake3::hash(req.credential.as_bytes()).as_bytes();
-                        if req.grant_type != "owner_grant"
-                            || !ct_eq_32(&got_hash, &state.owner_grant_hash)
-                        {
+                        let grant_ok = match req.grant_type.as_str() {
+                            "owner_grant" => ct_eq_32(&got_hash, &state.owner_grant_hash),
+                            "oidc_bearer" => state
+                                .oidc_bearer_hash
+                                .as_ref()
+                                .is_some_and(|expected| ct_eq_32(&got_hash, expected)),
+                            _ => false,
+                        };
+                        if !grant_ok {
                             state
                                 .token_fails
                                 .lock()

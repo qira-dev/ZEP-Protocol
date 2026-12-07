@@ -181,7 +181,8 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 
 ### 4.3 BLAKE3 Schema Pinning
 - Every `EXEC` and `EXEC_DAG` step carries `schema_blake3: [u8; 32]`.
-- Servers **MUST** compare `schema_blake3` against the registered capability's `BLAKE3(canonical_schema)` in constant time and reject mismatches with `SchemaDrift(9)`.
+- `canonical_schema` **MUST** be the **RFC 8785 (JCS)** canonicalization of the JSON schema (lexicographic UTF-16 key order, no insignificant whitespace, canonical number spelling). The golden vector `spec/vectors/jcs_input.json` → `jcs_canon.bin` pins the expected bytes across Rust, Python, and TypeScript. Non-JSON schemas are hashed as opaque bytes.
+- Servers **MUST** compare `schema_blake3` against the registered capability's `BLAKE3(canonical_schema)` in constant time and reject mismatches with `SchemaDrift(9)`. `CAP_SCHEMA` returns the canonical bytes so verifiers can re-hash them.
 
 ### 4.4 Cryptographic Human-in-the-Loop Approval (`ZEP-APPROVAL-V2`)
 - Sensitive capabilities emit `APPROVAL_REQ(approval_id, cap_id, args_blake3, summary)` using a CSPRNG `approval_id` and hashing the **post-`$PREV`-expanded** argument bytes.

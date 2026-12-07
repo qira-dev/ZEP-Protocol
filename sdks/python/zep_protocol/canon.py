@@ -753,3 +753,45 @@ def exchange_token(
         url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
     return _read_bounded_json(req, timeout=timeout)
+
+
+def _jcs_encode(value: object) -> str:
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        raise ValueError("JCS helper rejects floating-point schema numbers")
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(_jcs_encode(v) for v in value) + "]"
+    if isinstance(value, dict):
+        parts = []
+        for key in sorted(value, key=lambda k: k.encode("utf-16-be")):
+            if not isinstance(key, str):
+                raise ValueError("JCS object keys must be strings")
+            parts.append(
+                json.dumps(key, ensure_ascii=False) + ":" + _jcs_encode(value[key])
+            )
+        return "{" + ",".join(parts) + "}"
+    raise ValueError(f"unsupported JSON type: {type(value)!r}")
+
+
+def canonicalize_json_bytes(raw: bytes) -> bytes:
+    """RFC 8785 (JCS) canonical bytes for a capability-schema JSON document.
+
+    Supports integers, strings, arrays, objects, booleans and null. Floating-point numbers are
+    rejected because the registry's capability schemas use integer constraints; the Rust
+    producer uses a full RFC 8785 implementation.
+    """
+
+    def _no_float(text: str) -> None:
+        raise ValueError(f"JCS helper rejects float {text!r}")
+
+    value = json.loads(raw.decode("utf-8"), parse_float=_no_float)
+    return _jcs_encode(value).encode("utf-8")

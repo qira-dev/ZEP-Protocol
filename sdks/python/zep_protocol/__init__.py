@@ -6,6 +6,7 @@ from .canon import (
     MAX_FRAME_PAYLOAD,
     ZEP_VERSION,
     ApprovalReqPayload,
+    canonicalize_json_bytes,
     ApprovalRespPayload,
     CapIndexEntry,
     CapIndexPayload,

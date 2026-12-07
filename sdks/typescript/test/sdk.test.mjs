@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   ErrorCode,
+  canonicalizeJson,
   Flags,
   Lane,
   MediaType,
@@ -234,6 +235,12 @@ test("All 11 normative ZEP-Canon payloads match spec/vectors/*.bin byte-for-byte
     assert.deepEqual(actual, expected, `encode mismatch for ${name}`);
     assert.deepEqual(decode(expected), obj, `decode mismatch for ${name}`);
   }
+});
+
+test("RFC 8785 JCS canonicalization golden vector", () => {
+  const input = fs.readFileSync(path.join(VECTORS_DIR, "jcs_input.json"), "utf8");
+  const expected = fs.readFileSync(path.join(VECTORS_DIR, "jcs_canon.bin"));
+  assert.deepEqual(Buffer.from(canonicalizeJson(input), "utf8"), expected);
 });
 
 test("discoverWellKnown and exchangeToken HTTP helpers", async () => {

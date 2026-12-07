@@ -124,6 +124,16 @@ impl SessionFsm {
     }
 }
 
+/// Canonicalizes a JSON schema per **RFC 8785 (JCS)** so key order, whitespace, and number
+/// spelling cannot produce divergent `schema_blake3` pins across producers. Invalid JSON is
+/// treated as opaque schema bytes and returned unchanged.
+pub fn canonicalize_schema(raw: Vec<u8>) -> Vec<u8> {
+    match serde_json::from_slice::<serde_json::Value>(&raw) {
+        Ok(value) => serde_jcs::to_vec(&value).unwrap_or(raw),
+        Err(_) => raw,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CapDefinition {
     pub cap_id: u32,
@@ -151,6 +161,10 @@ impl CapRegistry {
         tags: impl Into<String>,
         schema_bytes: Vec<u8>,
     ) -> [u8; 32] {
+        // RFC 8785 (JCS) canonicalization before BLAKE3 pinning: two semantically identical
+        // schemas that differ only in key order/whitespace must derive the same pin. Schemas
+        // that are not valid JSON are hashed as-is (the registry accepts opaque schema bytes).
+        let schema_bytes = canonicalize_schema(schema_bytes);
         let hash = schema_hash(&schema_bytes);
         if !self.caps.contains_key(&cap_id) {
             self.order.push(cap_id);
@@ -225,6 +239,44 @@ impl CapRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jcs_canonicalization_derives_identical_schema_pins() {
+        let mut a = CapRegistry::new();
+        let ha = a.register(1, "x", "t", br#"{"b":1,"a":[true,null,"x"]}"#.to_vec());
+        let mut b = CapRegistry::new();
+        let hb = b.register(
+            1,
+            "x",
+            "t",
+            br#"{ "a" : [true, null, "x"], "b" : 1 }"#.to_vec(),
+        );
+        assert_eq!(
+            ha, hb,
+            "semantically identical schemas must pin identically"
+        );
+        assert_eq!(
+            a.schema_response(1).unwrap().schema_bytes,
+            br#"{"a":[true,null,"x"],"b":1}"#
+        );
+
+        // Invalid JSON is preserved opaquely (not dropped or rewritten).
+        let mut c = CapRegistry::new();
+        c.register(2, "y", "t", b"not-json".to_vec());
+        assert_eq!(c.schema_response(2).unwrap().schema_bytes, b"not-json");
+    }
+
+    #[test]
+    fn jcs_matches_cross_language_golden_vector() {
+        let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("spec")
+            .join("vectors");
+        let input = std::fs::read(vectors.join("jcs_input.json")).unwrap();
+        let expected = std::fs::read(vectors.join("jcs_canon.bin")).unwrap();
+        assert_eq!(canonicalize_schema(input), expected);
+    }
 
     #[test]
     fn fsm_rejects_exec_before_ready() {

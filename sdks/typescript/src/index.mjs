@@ -779,3 +779,37 @@ export async function exchangeToken(baseUrl, request, timeoutMs = 5000) {
   }
   return await readBoundedJson(resp, "ZEP token exchange");
 }
+
+function jcsEncode(value) {
+  if (value === null) return "null";
+  if (value === true) return "true";
+  if (value === false) return "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new RangeError("JCS rejects non-finite numbers");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return "[" + value.map(jcsEncode).join(",") + "]";
+  }
+  if (typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const key of keys) {
+      parts.push(JSON.stringify(key) + ":" + jcsEncode(value[key]));
+    }
+    return "{" + parts.join(",") + "}";
+  }
+  throw new TypeError(`unsupported JSON type: ${typeof value}`);
+}
+
+/**
+ * RFC 8785 (JCS) canonical JSON string. Object keys are sorted by UTF-16 code units, strings
+ * use minimal escaping, and numbers use ECMAScript `Number::toString` (the JCS reference).
+ */
+export function canonicalizeJson(raw) {
+  const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+  return jcsEncode(value);
+}

@@ -18,6 +18,7 @@ if str(SDK_ROOT) not in sys.path:
 
 from zep_protocol import (  # noqa: E402
     ApprovalReqPayload,
+    canonicalize_json_bytes,
     ApprovalRespPayload,
     CapIndexEntry,
     CapIndexPayload,
@@ -77,6 +78,11 @@ class TestGoldenVectors(unittest.TestCase):
         with self.assertRaises(ZepWireError) as ctx:
             FrameHeader.decode(bad)
         self.assertEqual(ctx.exception.code, ErrorCode.BAD_CRC)
+
+    def test_jcs_canonicalization_golden_vector(self) -> None:
+        raw = (VECTORS_DIR / "jcs_input.json").read_bytes()
+        expected = (VECTORS_DIR / "jcs_canon.bin").read_bytes()
+        self.assertEqual(canonicalize_json_bytes(raw), expected)
 
     def test_all_zep_canon_payload_vectors_byte_for_byte(self) -> None:
         cases = [

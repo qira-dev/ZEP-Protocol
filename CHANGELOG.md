@@ -19,6 +19,7 @@ All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in 
 - **`EXEC_DAG` `$STEP[i]`:** DAG steps may reference the output of any earlier step in the same execution (`$STEP[0]`…), alongside `$PREV`; expansion is bounded by `MAX_FRAME_PAYLOAD`, and unknown/malformed indices fail with `DecodeError`. Covered by daemon unit tests and a live three-step DAG e2e.
 - **MCP wrapping:** `zep wrap-mcp` is an alias for the existing stdio MCP server bridge (`zep mcp-bridge`).
 - **Wire/API completion (Phase 4):** `CAP_INDEX` accepts an optional `CapIndexQuery` (`offset`, `limit`, case-insensitive `filter` over name/tags; default page 256, hard page cap 4096) and `ZepClient::cap_index_page` consumes it. `ContentPart`'s former reserved byte is now a taint flag (`is_untrusted`, values 0/1; 2+ rejected) across Rust/Python/TS. Capabilities advertise a `read-only` tag for side-effect-free, retry-safe operations.
+- **RFC 8785 JCS schema pinning:** `CapRegistry::register` canonicalizes JSON schemas (serde_jcs) before `BLAKE3`, so key order/whitespace cannot shift pins; `CAP_SCHEMA` serves the canonical bytes. Python/TypeScript SDKs ship matching canonicalizers (integer schemas) validated by the shared `spec/vectors/jcs_input.json` → `jcs_canon.bin` golden vector.
 
 ## [5.0.0] — 2026-12-07
 

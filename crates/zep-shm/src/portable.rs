@@ -24,18 +24,56 @@ impl From<io::Error> for ShmError {
     }
 }
 
-/// Portable peer monitor stub for non-Linux targets (macOS / Windows).
+/// Portable peer monitor for non-Linux targets (macOS / Windows): probes process liveness via
+/// `kill(pid, 0)` (Unix) or `OpenProcess` + `WaitForSingleObject` (Windows). The loopback TCP
+/// fallback also signals death with EOF; this monitor lets callers fail fast before blocking.
 pub struct PidMonitor {
     pid: i32,
 }
 
 impl PidMonitor {
     pub fn open(pid: i32) -> io::Result<Self> {
+        if pid <= 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+        }
         Ok(Self { pid })
     }
 
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// Returns `true` while the peer process exists (a zombie still counts as existing).
+    #[cfg(unix)]
+    pub fn is_alive(&self) -> bool {
+        let rc = unsafe { libc::kill(self.pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM means the process exists but is owned by another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(windows)]
+    pub fn is_alive(&self) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, self.pid as u32) };
+        if handle.is_null() {
+            return false;
+        }
+        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        wait == WAIT_TIMEOUT
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn is_alive(&self) -> bool {
+        true
     }
 }
 
@@ -103,8 +141,11 @@ impl ShmReceiver {
     pub fn recv_frame_into_or_dead(
         &self,
         buf: &mut Vec<u8>,
-        _peer: &PidMonitor,
+        peer: &PidMonitor,
     ) -> Result<FrameHeader, ShmError> {
+        if !peer.is_alive() {
+            return Err(ShmError::PeerDead);
+        }
         self.recv_frame_into(buf)
     }
 
@@ -241,8 +282,11 @@ impl ShmChannel {
     pub fn recv_frame_into_or_dead(
         &self,
         buf: &mut Vec<u8>,
-        _peer: &PidMonitor,
+        peer: &PidMonitor,
     ) -> Result<FrameHeader, ShmError> {
+        if !peer.is_alive() {
+            return Err(ShmError::PeerDead);
+        }
         self.recv_frame_into(buf)
     }
 }

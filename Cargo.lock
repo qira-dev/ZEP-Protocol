@@ -1741,6 +1741,7 @@ version = "5.0.0"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
+ "windows-sys 0.61.2",
  "zep-wire",
 ]
 

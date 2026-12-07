@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zep_bridge::inbound::hex_encode;
 use zep_bridge::{
@@ -24,7 +25,7 @@ use zep_net::{
     exchange_token_http, fetch_well_known, TokenExchangeRequest, ZepClient, WELL_KNOWN_PATH,
 };
 use zep_sec::{sign_approval, AuthorityKeypair, CapabilityScope, CapabilityToken};
-use zep_wire::{MediaType, HEADER_SIZE, MAX_FRAME_PAYLOAD, ZEP_VERSION};
+use zep_wire::{FrameHeader, MediaType, HEADER_SIZE, MAX_FRAME_PAYLOAD, ZEP_VERSION};
 
 fn print_usage() {
     eprintln!(
@@ -41,6 +42,8 @@ fn print_usage() {
            zep doctor\n\
            zep inspect [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
                        [--cert <der>] [--transport <quic|wss|shm>]\n\
+           zep service <install|start|stop|uninstall> [--root <dir>] [--id <name>] [--print]\n\
+           zep trace --hex <32-byte-header-hex...> | --file <headers.bin>\n\
            zep call <capability> [arg] [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
                     [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep chat --provider <gemini|anthropic|openai|ollama> --model <name> --prompt <text>\n\
@@ -1011,6 +1014,253 @@ fn cmd_mcp_bridge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn trace_header_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(HEADER_SIZE) {
+        return Err(format!(
+            "trace input must be a non-empty multiple of {HEADER_SIZE} bytes"
+        ));
+    }
+    let mut out = Vec::new();
+    for (idx, chunk) in bytes.as_chunks::<HEADER_SIZE>().0.iter().enumerate() {
+        let raw = *chunk;
+        match FrameHeader::decode(&raw) {
+            Ok(h) => out.push(format!(
+                "#{idx:04} opcode={:?} flags=0x{:02x} lane={:?} stream={} len={} seq={} epoch={} crc=0x{:08x}",
+                h.opcode,
+                h.flags,
+                h.lane,
+                h.stream_id,
+                h.payload_len,
+                h.seq,
+                h.epoch,
+                h.header_crc32c
+            )),
+            Err(e) => out.push(format!("#{idx:04} INVALID ({e:?})")),
+        }
+    }
+    Ok(out)
+}
+
+fn cmd_trace(args: &[String]) -> Result<(), String> {
+    let mut hex: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hex" if i + 1 < args.len() => {
+                hex = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--file" if i + 1 < args.len() => {
+                file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let bytes = if let Some(h) = hex {
+        decode_hex_vec(&h).map_err(|e| format!("invalid --hex: {e}"))?
+    } else if let Some(f) = file {
+        fs::read(&f).map_err(|e| format!("failed to read '{f}': {e}"))?
+    } else {
+        return Err("usage: zep trace --hex <64-hex-header...> | --file <headers.bin>".into());
+    };
+    for line in trace_header_lines(&bytes)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+struct ServiceSpec {
+    path: PathBuf,
+    content: String,
+    hint: String,
+}
+
+#[cfg(target_os = "linux")]
+fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = home.join(".config/systemd/user/zepd.service");
+    let content = format!(
+        "[Unit]\nDescription=ZEP daemon ({id})\nAfter=network.target\n\n\
+         [Service]\nExecStart={exe} daemon --root {root} --id {id}\nRestart=on-failure\n\n\
+         [Install]\nWantedBy=default.target\n"
+    );
+    ServiceSpec {
+        path,
+        content,
+        hint: "systemctl --user daemon-reload && systemctl --user enable --now zepd".into(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = home.join("Library/LaunchAgents/dev.zep.zepd.plist");
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.zep.zepd</string>
+  <key>ProgramArguments</key><array>
+    <string>{exe}</string><string>daemon</string><string>--root</string><string>{root}</string><string>--id</string><string>{id}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+"#
+    );
+    ServiceSpec {
+        path,
+        content,
+        hint: "launchctl load -w ~/Library/LaunchAgents/dev.zep.zepd.plist".into(),
+    }
+}
+
+#[cfg(windows)]
+fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = base.join("zep").join("install-service.cmd");
+    let content = format!(
+        "@echo off\r\nsc.exe create ZEPDaemon binPath= \"{exe} daemon --root {root} --id {id}\" start= auto\r\nsc.exe start ZEPDaemon\r\n"
+    );
+    ServiceSpec {
+        path,
+        content,
+        hint: "run the generated .cmd in an elevated shell (Windows SCM requires admin)".into(),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
+    ServiceSpec {
+        path: PathBuf::from("zepd-service.txt"),
+        content: format!("{exe} daemon --root {root} --id {id}\n"),
+        hint: "no native service manager for this target; run the command manually".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn service_action(action: &str) -> Result<(), String> {
+    let status = Command::new("systemctl")
+        .args(["--user", action, "zepd"])
+        .status()
+        .map_err(|e| format!("systemctl --user {action} zepd: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("systemctl --user {action} zepd failed: {status}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn service_action(action: &str) -> Result<(), String> {
+    let status = Command::new("launchctl")
+        .args([action, "dev.zep.zepd"])
+        .status()
+        .map_err(|e| format!("launchctl {action} dev.zep.zepd: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("launchctl {action} dev.zep.zepd failed: {status}"))
+    }
+}
+
+#[cfg(windows)]
+fn service_action(action: &str) -> Result<(), String> {
+    let status = Command::new("sc.exe")
+        .args([action, "ZEPDaemon"])
+        .status()
+        .map_err(|e| format!("sc.exe {action} ZEPDaemon: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("sc.exe {action} ZEPDaemon failed: {status}"))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn service_action(_action: &str) -> Result<(), String> {
+    Err("no native service manager for this target".into())
+}
+
+fn cmd_service(args: &[String]) -> Result<(), String> {
+    let action = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .map(String::as_str)
+        .unwrap_or("install");
+    let mut root = env::current_dir()
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .into_owned();
+    let mut id = "pc-control".to_owned();
+    let mut print_only = false;
+    let mut i = usize::from(args.first().is_some_and(|a| !a.starts_with("--")));
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" if i + 1 < args.len() => {
+                root = args[i + 1].clone();
+                i += 2;
+            }
+            "--id" if i + 1 < args.len() => {
+                id = args[i + 1].clone();
+                i += 2;
+            }
+            "--print" => {
+                print_only = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let exe = env::current_exe()
+        .map_err(|e| format!("current_exe: {e}"))?
+        .to_string_lossy()
+        .into_owned();
+    let spec = service_spec(&exe, &root, &id);
+
+    match action {
+        "install" => {
+            if print_only {
+                println!("{}", spec.content);
+                println!("# next: {}", spec.hint);
+                return Ok(());
+            }
+            if let Some(parent) = spec.path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            fs::write(&spec.path, &spec.content)
+                .map_err(|e| format!("write {}: {e}", spec.path.display()))?;
+            println!("Wrote {}\nNext: {}", spec.path.display(), spec.hint);
+            Ok(())
+        }
+        "uninstall" => {
+            if spec.path.exists() {
+                fs::remove_file(&spec.path)
+                    .map_err(|e| format!("remove {}: {e}", spec.path.display()))?;
+                println!("Removed {}", spec.path.display());
+            } else {
+                println!("Not installed: {}", spec.path.display());
+            }
+            Ok(())
+        }
+        "start" => service_action("start"),
+        "stop" => service_action("stop"),
+        other => Err(format!(
+            "unknown service action '{other}'; use install|start|stop|uninstall"
+        )),
+    }
+}
+
 fn parse_u32_csv(s: &str) -> Result<Vec<u32>, String> {
     s.split(',')
         .filter(|x| !x.trim().is_empty())
@@ -1303,6 +1553,8 @@ async fn main() {
         "discover" => cmd_discover(&args[2..]).await,
         "doctor" => cmd_doctor(&args[2..]).await,
         "inspect" => cmd_inspect(&args[2..]).await,
+        "service" => cmd_service(&args[2..]),
+        "trace" => cmd_trace(&args[2..]),
         "call" => cmd_call(&args[2..]).await,
         "chat" => cmd_chat(&args[2..]).await,
         "mcp-bridge" => cmd_mcp_bridge(&args[2..]),
@@ -1319,5 +1571,45 @@ async fn main() {
     if let Err(e) = res {
         eprintln!("zep error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zep_wire::{Lane, Opcode};
+
+    #[test]
+    fn trace_decodes_valid_and_invalid_headers() {
+        let header = FrameHeader::new(Opcode::Exec, 0x01, Lane::ToolCall, 7, 3, 9, 2).encode();
+        let lines = trace_header_lines(&header).unwrap();
+        assert!(lines[0].contains("opcode=Exec"));
+        assert!(lines[0].contains("stream=7"));
+        assert!(lines[0].contains("len=3"));
+        assert!(lines[0].contains("seq=9"));
+
+        let mut bad = header.to_vec();
+        bad[0] ^= 0xff;
+        assert!(trace_header_lines(&bad).unwrap()[0].contains("INVALID"));
+        assert!(trace_header_lines(&header[..HEADER_SIZE - 1]).is_err());
+    }
+
+    #[test]
+    fn service_spec_renders_platform_launcher() {
+        let spec = service_spec("/usr/local/bin/zep", "/tmp/root", "pc");
+        #[cfg(target_os = "linux")]
+        assert!(spec
+            .content
+            .contains("ExecStart=/usr/local/bin/zep daemon --root /tmp/root --id pc"));
+        #[cfg(target_os = "macos")]
+        assert!(spec.content.contains("<string>/usr/local/bin/zep</string>"));
+        #[cfg(windows)]
+        assert!(spec.content.contains("sc.exe create ZEPDaemon"));
+        assert!(
+            spec.hint.contains("systemctl")
+                || spec.hint.contains("launchctl")
+                || spec.hint.contains("elevated")
+                || spec.hint.contains("manually")
+        );
     }
 }

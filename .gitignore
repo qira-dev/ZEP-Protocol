@@ -3,6 +3,11 @@
 *.pdb
 *.sock
 bench_tmp_*.png
+zep_bench_tmp_*.png
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/Cargo.lock
 .DS_Store
 Thumbs.db
 .env

@@ -1,0 +1,26 @@
+[package]
+name = "zep-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zep-wire = { path = "../crates/zep-wire" }
+
+[[bin]]
+name = "frame_header"
+path = "fuzz_targets/frame_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "canon_payloads"
+path = "fuzz_targets/canon_payloads.rs"
+test = false
+doc = false
+
+[workspace]

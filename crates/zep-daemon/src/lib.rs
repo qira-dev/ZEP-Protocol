@@ -756,6 +756,49 @@ async fn handle_http_request(
     json_response(status_code(status), resp_body)
 }
 
+const STREAM_CHUNK_MIN: usize = 64 * 1024;
+const STREAM_CHUNK_MAX: usize = 256 * 1024;
+
+/// Sends a `RESULT` payload, splitting canonically-encoded bodies larger than 256 KiB into
+/// adaptive 64–256 KiB `DATA` frames with `END_STREAM` on the final chunk. Non-canon results
+/// and small payloads remain a single `RESULT` frame.
+async fn send_result_maybe_streamed<T: ZepTransport>(
+    transport: &mut T,
+    sess: &mut zep_sec::NoiseSession,
+    lane: Lane,
+    stream_id: u32,
+    opcode: Opcode,
+    frame_flags: u8,
+    bytes: &[u8],
+) {
+    let streamable = opcode == Opcode::Result
+        && (frame_flags & flags::CODEC_CANON) != 0
+        && bytes.len() > STREAM_CHUNK_MAX;
+    if !streamable {
+        let _ = send_e2ee(
+            transport,
+            sess,
+            opcode,
+            frame_flags | flags::END_STREAM,
+            lane,
+            stream_id,
+            bytes,
+        )
+        .await;
+        return;
+    }
+
+    let chunk_size = (bytes.len() / 8).clamp(STREAM_CHUNK_MIN, STREAM_CHUNK_MAX);
+    let total = bytes.len().div_ceil(chunk_size);
+    for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
+        let mut fl = frame_flags & !flags::END_STREAM;
+        if idx + 1 == total {
+            fl |= flags::END_STREAM;
+        }
+        let _ = send_e2ee(transport, sess, Opcode::Data, fl, lane, stream_id, chunk).await;
+    }
+}
+
 async fn send_e2ee<T: ZepTransport>(
     transport: &mut T,
     sess: &mut zep_sec::NoiseSession,
@@ -1499,13 +1542,13 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         } else {
                             chunk.data
                         };
-                        let _ = send_e2ee(
+                        send_result_maybe_streamed(
                             &mut transport,
                             sess,
-                            op,
-                            flags::END_STREAM | codec_flag,
                             Lane::BulkStream,
                             hdr.stream_id,
+                            op,
+                            flags::END_STREAM | codec_flag,
                             &out,
                         )
                         .await;
@@ -1843,13 +1886,13 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         exec_cache.insert(k, (op, out_bytes.clone(), out_flags));
                     }
                 }
-                let _ = send_e2ee(
+                send_result_maybe_streamed(
                     &mut transport,
                     sess,
-                    op,
-                    out_flags,
                     Lane::ToolCall,
                     hdr.stream_id,
+                    op,
+                    out_flags,
                     &out_bytes,
                 )
                 .await;
@@ -1953,13 +1996,13 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                     );
                                     exec_cache.insert(k, (op, out_bytes.clone(), out_flags));
                                 }
-                                let _ = send_e2ee(
+                                send_result_maybe_streamed(
                                     &mut transport,
                                     sess,
-                                    op,
-                                    out_flags,
                                     Lane::ToolCall,
                                     orig_stream,
+                                    op,
+                                    out_flags,
                                     &out_bytes,
                                 )
                                 .await;
@@ -2000,13 +2043,13 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                         } else {
                                             flags::NONE
                                         };
-                                        let _ = send_e2ee(
+                                        send_result_maybe_streamed(
                                             &mut transport,
                                             sess,
-                                            Opcode::Result,
-                                            flags::END_STREAM | flags::BATCH_DAG | cflag,
                                             Lane::ToolCall,
                                             orig_stream,
+                                            Opcode::Result,
+                                            flags::END_STREAM | flags::BATCH_DAG | cflag,
                                             &bytes,
                                         )
                                         .await;
@@ -2145,13 +2188,13 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         } else {
                             res.encode()
                         };
-                        let _ = send_e2ee(
+                        send_result_maybe_streamed(
                             &mut transport,
                             sess,
-                            Opcode::Result,
-                            flags::END_STREAM | flags::BATCH_DAG | codec_flag,
                             Lane::ToolCall,
                             hdr.stream_id,
+                            Opcode::Result,
+                            flags::END_STREAM | flags::BATCH_DAG | codec_flag,
                             &bytes,
                         )
                         .await;

@@ -28,7 +28,7 @@ use zep_sec::{
 use zep_wire::{
     flags, ApprovalReqPayload, ApprovalRespPayload, CapIndexPayload, CapSchemaResponse, DagStep,
     ErrorCode, ErrorPayload, EventPayload, ExecDagRequest, ExecRequest, Lane, Opcode,
-    ResultPayload, ResumePayload, SubscribePayload, WindowUpdatePayload,
+    ResultPayload, ResumePayload, SubscribePayload, WindowUpdatePayload, MAX_FRAME_PAYLOAD,
 };
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -846,11 +846,23 @@ impl ZepClient {
         F: FnMut(&ApprovalReqPayload, &[u8; 32]) -> Option<ApprovalRespPayload>,
     {
         let hs_hash = self.noise.handshake_hash();
+        let mut streamed: Vec<u8> = Vec::new();
         loop {
             let (frame, pt) = self.recv_e2ee().await?;
             match frame.header.opcode {
                 Opcode::Result => {
                     return ResultPayload::decode_canon(&pt).map_err(NetError::Wire);
+                }
+                Opcode::Data => {
+                    // Server streamed a large canon-encoded RESULT as DATA chunks; the final
+                    // chunk carries END_STREAM. Bound the accumulator to one max frame payload.
+                    if streamed.len().saturating_add(pt.len()) > MAX_FRAME_PAYLOAD as usize {
+                        return Err(NetError::Wire(ErrorCode::PayloadTooLarge));
+                    }
+                    streamed.extend_from_slice(&pt);
+                    if (frame.header.flags & flags::END_STREAM) != 0 {
+                        return ResultPayload::decode_canon(&streamed).map_err(NetError::Wire);
+                    }
                 }
                 Opcode::Error => {
                     return Err(parse_error_frame(&pt));

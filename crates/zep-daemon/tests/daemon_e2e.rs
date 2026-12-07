@@ -938,6 +938,7 @@ async fn zep_client_unified_e2e_over_quic_wss_shm_and_wal_resume() {
         format!("unified-zep-client-ok\n{}", "x".repeat(4096)),
     )
     .unwrap();
+    fs::write(root.join("big.txt"), vec![b'Z'; 600 * 1024]).unwrap();
 
     let mut cfg = DaemonConfig::local_ephemeral(root.clone(), "client-e2e-grant");
     cfg.services_dir = None;
@@ -1028,6 +1029,20 @@ async fn zep_client_unified_e2e_over_quic_wss_shm_and_wal_resume() {
             .unwrap();
         assert_eq!(res.status, 0);
         assert!(String::from_utf8_lossy(&res.body).contains("unified-zep-client-ok"));
+
+        // Large results are streamed as adaptive DATA chunks; the client reassembles them.
+        let big = client
+            .exec(
+                read_entry.cap_id,
+                read_entry.schema_blake3,
+                b"big.txt".to_vec(),
+                (tested_transports as u128) + 9100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(big.status, 0);
+        assert_eq!(big.body.len(), 600 * 1024);
+        assert!(big.body.iter().all(|&b| b == b'Z'));
 
         // Verify schema drift returns exact Wire(SchemaDrift)
         let mut bad_pin = read_entry.schema_blake3;

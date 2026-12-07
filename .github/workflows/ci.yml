@@ -24,6 +24,47 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@2739ab21c6af9681b483ae4fe5f3d56604407b2b # v2
+
+  miri:
+    name: Miri (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nightly with Miri
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+        with:
+          components: miri, rust-src
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Miri (wire/canon/header tests; rkyv and zstd are not interpretable)
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: cargo miri test -p zep-wire --lib -- --skip fuzz --skip zstd --skip rkyv --skip small_payloads
+
+  fuzz:
+    name: Fuzz smoke (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nightly
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz frame headers (30s)
+        run: cargo fuzz run frame_header -- -max_total_time=30 -max_len=4096
+      - name: Fuzz canon payloads (30s)
+        run: cargo fuzz run canon_payloads -- -max_total_time=30 -max_len=65536
+
   verify:
     name: Verify (${{ matrix.os }})
     strategy:

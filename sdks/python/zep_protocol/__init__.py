@@ -13,6 +13,7 @@ from .canon import (
     ContentPart,
     DagStep,
     ErrorCode,
+    ErrorPayload,
     EventPayload,
     ExecDagRequest,
     ExecRequest,
@@ -23,14 +24,17 @@ from .canon import (
     Opcode,
     ProgressPayload,
     ResultPayload,
+    ResumePayload,
+    SlabDescriptor,
     SubscribePayload,
     TypedResultPayload,
+    WindowUpdatePayload,
     ZepWireError,
     crc32c,
     discover_well_known,
     exchange_token,
 )
-from .ffi import ZepFfiError, ZepNativeWorker, find_libzep
+from .ffi import ZepFfiError, ZepLib, ZepNativeWorker, ZepRemoteClient, find_libzep
 
 __all__ = [
     "MAGIC",
@@ -41,6 +45,7 @@ __all__ = [
     "Opcode",
     "Lane",
     "ErrorCode",
+    "ErrorPayload",
     "MediaType",
     "ZepWireError",
     "ZepFfiError",
@@ -55,6 +60,9 @@ __all__ = [
     "ResultPayload",
     "ContentPart",
     "TypedResultPayload",
+    "WindowUpdatePayload",
+    "ResumePayload",
+    "SlabDescriptor",
     "ProgressPayload",
     "SubscribePayload",
     "EventPayload",
@@ -63,5 +71,7 @@ __all__ = [
     "discover_well_known",
     "exchange_token",
     "find_libzep",
+    "ZepLib",
     "ZepNativeWorker",
+    "ZepRemoteClient",
 ]

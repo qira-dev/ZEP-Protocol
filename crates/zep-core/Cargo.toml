@@ -4,5 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+blake3 = "1.8"
 zep-sec = { path = "../zep-sec" }
 zep-wire = { path = "../zep-wire" }

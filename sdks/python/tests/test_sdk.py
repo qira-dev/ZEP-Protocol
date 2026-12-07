@@ -25,6 +25,7 @@ from zep_protocol import (  # noqa: E402
     ContentPart,
     DagStep,
     ErrorCode,
+    ErrorPayload,
     EventPayload,
     ExecDagRequest,
     ExecRequest,
@@ -35,10 +36,15 @@ from zep_protocol import (  # noqa: E402
     Opcode,
     ProgressPayload,
     ResultPayload,
+    ResumePayload,
+    SlabDescriptor,
     SubscribePayload,
     TypedResultPayload,
+    WindowUpdatePayload,
     ZepFfiError,
+    ZepLib,
     ZepNativeWorker,
+    ZepRemoteClient,
     ZepWireError,
     discover_well_known,
     exchange_token,
@@ -174,6 +180,36 @@ class TestGoldenVectors(unittest.TestCase):
                 self.assertEqual(obj.encode_canon(), expected)
                 self.assertEqual(decoder(expected), obj)
 
+    def test_audit_regressions_codecs_utf8_flags_and_ssrf(self) -> None:
+        self.assertEqual(Flags.TYPED_RESULT, 0x80)
+        # Conflicting SLAB | E2EE rejected
+        bad_hdr = FrameHeader(Opcode.DATA, Flags.SLAB | Flags.E2EE, Lane.TOOL_CALL, 1, 40, 1, 1)
+        with self.assertRaises(ZepWireError) as ctx:
+            FrameHeader.decode(bad_hdr.encode())
+        self.assertEqual(ctx.exception.code, ErrorCode.DECODE_ERROR)
+
+        # UTF-8 char-boundary truncation (>65535 bytes of 4-byte emoji) decodes cleanly
+        long_emoji = "😀" * 20000
+        encoded = ProgressPayload(1, 1, 2, long_emoji).encode_canon()
+        decoded = ProgressPayload.decode_canon(encoded)
+        self.assertTrue(len(decoded.stage.encode("utf-8")) <= 0xFFFF)
+
+        # ErrorPayload, WindowUpdatePayload, ResumePayload, SlabDescriptor roundtrip
+        ep = ErrorPayload(ErrorCode.SCOPE_DENIED, "no access")
+        self.assertEqual(ErrorPayload.decode(ep.encode()), ep)
+        wu = WindowUpdatePayload(3, 4096)
+        self.assertEqual(WindowUpdatePayload.decode(wu.encode()), wu)
+        rp = ResumePayload(99, 1024)
+        self.assertEqual(ResumePayload.decode(rp.encode()), rp)
+        sd = SlabDescriptor(12345, bytes([0xAA]) * 32)
+        self.assertEqual(SlabDescriptor.decode(sd.encode()), sd)
+
+        # file:// SSRF blocked
+        with self.assertRaises(ValueError):
+            discover_well_known("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            exchange_token("file:///etc/passwd", "x", "11" * 32, [1])
+
 
 class TestNativeLibZepFfi(unittest.TestCase):
     def test_native_worker_cap_index_exec_dag_and_schema_drift(self) -> None:
@@ -251,68 +287,117 @@ class TestLiveZepdInterop(unittest.TestCase):
 
         env = os.environ.copy()
         env["ZEP_OWNER_GRANT"] = "py-live-test-grant"
-        proc = subprocess.Popen(
-            [
-                str(zepd_bin),
-                "--id",
-                "py-test-zepd",
-                "--root",
-                str(REPO_ROOT),
-                "--http",
-                "127.0.0.1:0",
-                "--quic",
-                "127.0.0.1:0",
-                "--wss",
-                "127.0.0.1:0",
-                "--no-local-reg",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        try:
-            assert proc.stdout is not None
-            discovery_url = None
-            for _ in range(10):
-                line = proc.stdout.readline()
-                if not line:
-                    break
-                if "Discovery :" in line:
-                    discovery_url = line.split("Discovery :", 1)[1].strip()
-                    break
-            self.assertIsNotNone(discovery_url, "zepd did not emit discovery URL")
-            base_url = discovery_url.removesuffix("/.well-known/zep.json")
-
-            manifest = discover_well_known(base_url)
-            self.assertEqual(manifest["server_id"], "py-test-zepd")
-            self.assertEqual(manifest["wire_version"], 1)
-            self.assertIn("zep-canon", manifest["codecs"])
-            self.assertGreaterEqual(len(manifest["transports"]), 2)
-
-            tok_resp = exchange_token(
-                base_url,
-                credential="py-live-test-grant",
-                subject_pubkey_hex="22" * 32,
-                requested_caps=[1, 2, 3],
-                ttl_secs=120,
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path = Path(tmp) / "zepd_cert.der"
+            sample_file = Path(tmp) / "remote.txt"
+            sample_file.write_text("hello-from-python-remote-e2ee", encoding="utf-8")
+            proc = subprocess.Popen(
+                [
+                    str(zepd_bin),
+                    "--id",
+                    "py-test-zepd",
+                    "--root",
+                    tmp,
+                    "--http",
+                    "127.0.0.1:0",
+                    "--quic",
+                    "127.0.0.1:0",
+                    "--wss",
+                    "127.0.0.1:0",
+                    "--write-cert",
+                    str(cert_path),
+                    "--no-local-reg",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
             )
-            tok_bytes = bytes.fromhex(tok_resp["token_hex"])
-            self.assertEqual(tok_bytes[:4], b"ZCAP")
-            self.assertEqual(
-                tok_resp["noise_static_pubkey"], manifest["noise_static_pubkey"]
-            )
-        finally:
-            proc.terminate()
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
+                assert proc.stdout is not None
+                discovery_url = None
+                for _ in range(12):
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if "Discovery :" in line:
+                        discovery_url = line.split("Discovery :", 1)[1].strip()
+                    if "TLS Cert  :" in line:
+                        break
+                self.assertIsNotNone(discovery_url, "zepd did not emit discovery URL")
+                base_url = discovery_url.removesuffix("/.well-known/zep.json")
+
+                manifest = discover_well_known(base_url)
+                self.assertEqual(manifest["server_id"], "py-test-zepd")
+                self.assertEqual(manifest["wire_version"], 1)
+                self.assertIn("zep-canon", manifest["codecs"])
+                self.assertIn("signature_hex", manifest)
+                self.assertGreaterEqual(len(manifest["transports"]), 2)
+
+                lib_path = find_libzep()
+                if lib_path is None:
+                    self.fail("libzep missing during live remote client test")
+                lib = ZepLib(lib_path)
+                holder_sec, holder_pub = lib.generate_keypair()
+
+                tok_resp = exchange_token(
+                    base_url,
+                    credential="py-live-test-grant",
+                    subject_pubkey_hex=holder_pub.hex(),
+                    requested_caps=[1, 2, 3],
+                    ttl_secs=120,
+                )
+                tok_bytes = bytes.fromhex(tok_resp["token_hex"])
+                self.assertEqual(tok_bytes[:4], b"ZCAP")
+                self.assertEqual(
+                    tok_resp["noise_static_pubkey"], manifest["noise_static_pubkey"]
+                )
+
+                cert_der = cert_path.read_bytes()
+                # Exercise live Noise_IK E2EE + ZPOP PoP over BOTH zep+quic:// and zep+wss://
+                for ep in manifest["transports"]:
+                    uri = ep["uri"]
+                    with ZepRemoteClient(
+                        uri=uri,
+                        noise_static_pubkey=manifest["noise_static_pubkey"],
+                        holder_secret_key=holder_sec,
+                        token=tok_bytes,
+                        cert_der=cert_der,
+                        lib_path=str(lib_path),
+                    ) as cli:
+                        self.assertEqual(cli.heartbeat(b"py-hb"), b"py-hb")
+                        idx = cli.cap_index()
+                        by_name = {e.name: e for e in idx.entries}
+                        self.assertIn("ping", by_name)
+                        self.assertIn("pc_read", by_name)
+
+                        ping = by_name["ping"]
+                        r_ping = cli.exec(ping.cap_id, ping.schema_blake3, b"")
+                        self.assertEqual(r_ping.status, 0)
+                        self.assertIn("pong", r_ping.parts[0].text())
+
+                        rf = by_name["pc_read"]
+                        r_file = cli.exec(rf.cap_id, rf.schema_blake3, b"remote.txt")
+                        self.assertEqual(r_file.status, 0)
+                        self.assertIn("hello-from-python-remote-e2ee", r_file.parts[0].text())
+
+                        # 1-bit pin tamper -> SchemaDrift(9)
+                        bad_pin = bytearray(rf.schema_blake3)
+                        bad_pin[0] ^= 0x01
+                        with self.assertRaises(ZepFfiError) as ctx:
+                            cli.exec(rf.cap_id, bytes(bad_pin), b"remote.txt")
+                        self.assertEqual(ctx.exception.code, int(ErrorCode.SCHEMA_DRIFT))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

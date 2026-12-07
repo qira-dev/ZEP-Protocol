@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from enum import IntEnum
@@ -17,6 +18,7 @@ MAX_CONTENT_PARTS = 64
 MAX_CAP_INDEX_ENTRIES = 65_536
 MAX_DAG_STEPS = 64
 SLAB_DESCRIPTOR_LEN = 40
+MAX_HTTP_DISCOVERY_BYTES = 1024 * 1024
 
 
 class Flags:
@@ -27,6 +29,7 @@ class Flags:
     BATCH_DAG = 0x10
     SLAB = 0x20
     CODEC_CANON = 0x40
+    TYPED_RESULT = 0x80
 
 
 class Opcode(IntEnum):
@@ -178,6 +181,10 @@ class FrameHeader:
             raise ZepWireError(ErrorCode.INVALID_LANE) from exc
         if payload_len > max_payload:
             raise ZepWireError(ErrorCode.PAYLOAD_TOO_LARGE)
+        if (flags_val & Flags.SLAB) and (
+            (flags_val & Flags.E2EE) or (flags_val & Flags.COMPRESSED_ZSTD)
+        ):
+            raise ZepWireError(ErrorCode.DECODE_ERROR, "conflicting SLAB flags")
         return cls(
             opcode=opcode,
             flags=flags_val,
@@ -241,7 +248,11 @@ class _CanonReader:
 def _push_str(out: bytearray, s: str) -> None:
     b = s.encode("utf-8")
     if len(b) > 0xFFFF:
-        b = b[:0xFFFF]
+        # Truncate cleanly on a UTF-8 codepoint boundary (never split multi-byte sequences).
+        end = 0xFFFF
+        while end > 0 and (b[end] & 0xC0) == 0x80:
+            end -= 1
+        b = b[:end]
     out += struct.pack("<H", len(b))
     out += b
 
@@ -439,7 +450,9 @@ class TypedResultPayload:
             slab_flag = r.read_u8()
             if slab_flag > 1:
                 raise ZepWireError(ErrorCode.DECODE_ERROR)
-            _reserved = r.read_u8()
+            reserved = r.read_u8()
+            if reserved != 0:
+                raise ZepWireError(ErrorCode.DECODE_ERROR, "non-zero reserved byte")
             data = r.read_bytes()
             if slab_flag == 1 and len(data) != SLAB_DESCRIPTOR_LEN:
                 raise ZepWireError(ErrorCode.DECODE_ERROR)
@@ -578,13 +591,100 @@ class ApprovalRespPayload:
         return cls(approval_id, approved_b == 1, expires, buf[17:49], buf[49:113])
 
 
+@dataclass(frozen=True)
+class ErrorPayload:
+    code: ErrorCode
+    message: str
+
+    def encode(self) -> bytes:
+        out = bytearray(struct.pack("<H", int(self.code)))
+        _push_str(out, self.message)
+        return bytes(out)
+
+    @classmethod
+    def decode(cls, buf: bytes) -> "ErrorPayload":
+        r = _CanonReader(buf)
+        raw_code = r.read_u16()
+        try:
+            code = ErrorCode(raw_code)
+        except ValueError as exc:
+            raise ZepWireError(ErrorCode.DECODE_ERROR, "unknown error code") from exc
+        msg = r.read_str()
+        r.finish()
+        return cls(code, msg)
+
+
+@dataclass(frozen=True)
+class WindowUpdatePayload:
+    stream_id: int
+    credit_delta: int
+
+    def encode(self) -> bytes:
+        return struct.pack("<II", self.stream_id, self.credit_delta)
+
+    @classmethod
+    def decode(cls, buf: bytes) -> "WindowUpdatePayload":
+        if len(buf) != 8:
+            raise ZepWireError(ErrorCode.DECODE_ERROR)
+        sid, delta = struct.unpack_from("<II", buf, 0)
+        return cls(sid, delta)
+
+
+@dataclass(frozen=True)
+class ResumePayload:
+    job_id: int
+    byte_offset: int
+
+    def encode(self) -> bytes:
+        return struct.pack("<QQ", self.job_id, self.byte_offset)
+
+    @classmethod
+    def decode(cls, buf: bytes) -> "ResumePayload":
+        if len(buf) != 16:
+            raise ZepWireError(ErrorCode.DECODE_ERROR)
+        jid, off = struct.unpack_from("<QQ", buf, 0)
+        return cls(jid, off)
+
+
+@dataclass(frozen=True)
+class SlabDescriptor:
+    length: int
+    blake3: bytes
+
+    def encode(self) -> bytes:
+        if len(self.blake3) != 32:
+            raise ValueError("blake3 must be 32 bytes")
+        return struct.pack("<Q", self.length) + self.blake3
+
+    @classmethod
+    def decode(cls, buf: bytes) -> "SlabDescriptor":
+        if len(buf) != SLAB_DESCRIPTOR_LEN:
+            raise ZepWireError(ErrorCode.DECODE_ERROR)
+        length = struct.unpack_from("<Q", buf, 0)[0]
+        return cls(length, buf[8:40])
+
+
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"unsupported or invalid HTTP URL scheme: {url!r}")
+    return url
+
+
+def _read_bounded_json(req_or_url, timeout: float) -> dict:
+    with urllib.request.urlopen(req_or_url, timeout=timeout) as resp:
+        raw = resp.read(MAX_HTTP_DISCOVERY_BYTES + 1)
+        if len(raw) > MAX_HTTP_DISCOVERY_BYTES:
+            raise ValueError("HTTP response exceeded 1 MiB safety limit")
+        return json.loads(raw.decode("utf-8"))
+
+
 def discover_well_known(base_url: str, timeout: float = 5.0) -> dict:
     """Fetches `/.well-known/zep.json` from a running `zepd` HTTP discovery endpoint."""
-    url = base_url.rstrip("/")
+    url = _validate_http_url(base_url.rstrip("/"))
     if not url.endswith("/.well-known/zep.json"):
         url = f"{url}/.well-known/zep.json"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return _read_bounded_json(url, timeout=timeout)
 
 
 def exchange_token(
@@ -597,7 +697,7 @@ def exchange_token(
     timeout: float = 5.0,
 ) -> dict:
     """Exchanges an owner/OAuth credential at `POST /zep/token` for an Ed25519 `zep-cap` token."""
-    url = base_url.rstrip("/")
+    url = _validate_http_url(base_url.rstrip("/"))
     if not url.endswith("/zep/token"):
         url = f"{url}/zep/token"
     body = json.dumps(
@@ -613,5 +713,4 @@ def exchange_token(
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return _read_bounded_json(req, timeout=timeout)

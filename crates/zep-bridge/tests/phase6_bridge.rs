@@ -136,6 +136,19 @@ fn outbound_adapters_import_mcp_and_utcp_manifests() {
 
     let idx = reg.index_payload();
     assert_eq!(idx.entries.len(), 3);
-    assert!(reg.schema_response(100).is_ok());
+    let schema100 = reg.schema_response(100).unwrap();
+    let parsed100: Value = serde_json::from_slice(&schema100.schema_bytes).unwrap();
+    assert_eq!(parsed100, json!({"type": "object"}));
     assert!(reg.schema_response(200).is_ok());
+
+    // JSON-RPC 2.0 notifications (without "id") MUST return None, not a response!
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut bridge = McpInboundBridge::new(PcNativeWorker::new(repo_root));
+    assert!(bridge
+        .handle_jsonrpc_opt(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .is_none());
 }

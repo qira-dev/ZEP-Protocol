@@ -488,4 +488,92 @@ fn security_sandboxing_secret_blocking_root_denial_and_malformed_rkyv() {
     assert!(worker
         .execute(CAP_PC_READ, &[0xFF, b'Z', b'P', b'1', 0x00, 0x01])
         .is_err());
+
+    // 7. Audit regressions:
+    // - `.ssh/rules.md` MUST stay blocked (no rules.md bypass inside secret dirs).
+    fs::write(tmp.path().join(".ssh/rules.md"), "ssh-secret").unwrap();
+    assert!(worker.execute(CAP_PC_READ, b".ssh/rules.md").is_err());
+    // - `server.pem.bak` and `kubeconfig` MUST stay blocked.
+    fs::write(tmp.path().join("server.pem.bak"), "PEM").unwrap();
+    fs::write(tmp.path().join("kubeconfig"), "KUBE").unwrap();
+    assert!(worker.execute(CAP_PC_READ, b"server.pem.bak").is_err());
+    assert!(worker.execute(CAP_PC_READ, b"kubeconfig").is_err());
+    // - Valid filename with `..` (`report..final.txt`) MUST succeed!
+    worker
+        .execute(
+            CAP_PC_WRITE,
+            &PcWriteArgs {
+                path: "report..final.txt".into(),
+                content: "ok-double-dot".into(),
+                cwd: String::new(),
+            }
+            .encode(),
+        )
+        .unwrap();
+    assert_eq!(
+        s(worker.execute(CAP_PC_READ, b"report..final.txt").unwrap()),
+        "ok-double-dot"
+    );
+    // - ANSI-C `$'s'udo` and `rm -rf //` blocked in pc_shell.
+    assert!(worker
+        .execute(
+            CAP_PC_SHELL,
+            &PcShellArgs {
+                command: "$'s'udo id".into(),
+                cwd: String::new(),
+                timeout_ms: None,
+            }
+            .encode()
+        )
+        .is_err());
+    assert!(worker
+        .execute(
+            CAP_PC_SHELL,
+            &PcShellArgs {
+                command: "rm -rf //".into(),
+                cwd: String::new(),
+                timeout_ms: None,
+            }
+            .encode()
+        )
+        .is_err());
+    // - Per-session job isolation: owner B cannot read/kill owner A's job!
+    #[cfg(unix)]
+    let sleep_cmd = "sleep 10";
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 10 127.0.0.1 >nul";
+    let started = s(worker
+        .execute_for_owner(
+            "session-a",
+            CAP_PC_JOB_START,
+            &PcJobStartArgs {
+                command: sleep_cmd.into(),
+                cwd: String::new(),
+                timeout_sec: Some(30),
+            }
+            .encode(),
+        )
+        .unwrap());
+    let jid = parse_job_id(&started);
+    assert!(worker
+        .execute_for_owner(
+            "session-b",
+            CAP_PC_JOB_STATUS,
+            &PcJobStatusArgs { id: jid.clone() }.encode(),
+        )
+        .is_err());
+    assert!(worker
+        .execute_for_owner(
+            "session-b",
+            CAP_PC_JOB_KILL,
+            &PcJobKillArgs { id: jid.clone() }.encode(),
+        )
+        .is_err());
+    worker
+        .execute_for_owner(
+            "session-a",
+            CAP_PC_JOB_KILL,
+            &PcJobKillArgs { id: jid }.encode(),
+        )
+        .unwrap();
 }

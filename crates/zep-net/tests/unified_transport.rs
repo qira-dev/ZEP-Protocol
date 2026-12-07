@@ -498,7 +498,7 @@ async fn quic_0rtt_reconnect_executes_full_zep_suite() {
     let cert = generate_self_signed_localhost().unwrap();
 
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let quic_srv = std::sync::Arc::new(QuicServer::bind(addr, &cert).unwrap());
+    let quic_srv = std::sync::Arc::new(QuicServer::bind_0rtt(addr, &cert).unwrap());
     let bound = quic_srv.local_addr().unwrap();
 
     // Accept two sequential connections: first warms TLS 1.3 session ticket, second uses 0-RTT.

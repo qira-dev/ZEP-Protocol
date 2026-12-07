@@ -2,22 +2,40 @@
 
 use crate::{BoxFuture, NetError, ZepFrame, ZepTransport};
 use std::sync::{Arc, Mutex};
-use zep_shm::{ShmChannel, ShmError};
+use zep_shm::{PidMonitor, ShmChannel, ShmError, ShmReceiver, ShmSender};
 use zep_wire::FrameHeader;
 
 /// Local `zep+shm://` adapter implementing the unified `ZepTransport` trait.
+/// Uses independent TX and RX locks so concurrent sends never deadlock against a blocked receive.
 pub struct ShmTransport {
-    ch: Arc<Mutex<ShmChannel>>,
+    tx: Arc<Mutex<ShmSender>>,
+    rx: Arc<Mutex<ShmReceiver>>,
+    peer_monitor: Option<Arc<PidMonitor>>,
+    seq: u64,
     epoch: u32,
 }
 
 impl ShmTransport {
     pub fn new(ch: ShmChannel) -> Self {
         let epoch = ch.epoch();
+        let (tx, rx) = ch.split();
         Self {
-            ch: Arc::new(Mutex::new(ch)),
+            tx: Arc::new(Mutex::new(tx)),
+            rx: Arc::new(Mutex::new(rx)),
+            peer_monitor: None,
+            seq: 0,
             epoch,
         }
+    }
+
+    /// Attaches a peer process monitor (`pidfd_open` on Linux) so SIGKILLed peers
+    /// immediately wake blocked `recv_frame` calls with `NetError::Closed`.
+    pub fn new_with_peer_pid(ch: ShmChannel, peer_pid: i32) -> Self {
+        let mut t = Self::new(ch);
+        if let Ok(mon) = PidMonitor::open(peer_pid) {
+            t.peer_monitor = Some(Arc::new(mon));
+        }
+        t
     }
 }
 
@@ -27,7 +45,8 @@ impl ZepTransport for ShmTransport {
     }
 
     fn next_seq(&mut self) -> u64 {
-        self.ch.lock().unwrap().next_seq()
+        self.seq += 1;
+        self.seq
     }
 
     fn epoch(&self) -> u32 {
@@ -39,31 +58,38 @@ impl ZepTransport for ShmTransport {
         header: &'a FrameHeader,
         payload: &'a [u8],
     ) -> BoxFuture<'a, Result<(), NetError>> {
-        let ch = Arc::clone(&self.ch);
+        let tx = Arc::clone(&self.tx);
         let hdr = *header;
         let data = payload.to_vec();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || ch.lock().unwrap().send_raw_frame(&hdr, &data))
-                .await
-                .map_err(|e| NetError::Transport(format!("shm join: {e}")))?
-                .map_err(NetError::Io)
+            tokio::task::spawn_blocking(move || {
+                tx.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send_raw_frame(&hdr, &data)
+            })
+            .await
+            .map_err(|e| NetError::Transport(format!("shm join: {e}")))?
+            .map_err(NetError::Io)
         })
     }
 
     fn recv_frame(&mut self) -> BoxFuture<'_, Result<ZepFrame, NetError>> {
-        let ch = Arc::clone(&self.ch);
+        let rx = Arc::clone(&self.rx);
+        let peer_monitor = self.peer_monitor.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let mut buf = Vec::new();
-                let hdr = ch
-                    .lock()
-                    .unwrap()
-                    .recv_frame_into(&mut buf)
-                    .map_err(|e| match e {
-                        ShmError::Closed | ShmError::PeerDead => NetError::Closed,
-                        ShmError::Wire(code) => NetError::Wire(code),
-                        ShmError::Io(io_err) => NetError::Io(io_err),
-                    })?;
+                let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                let res = if let Some(mon) = &peer_monitor {
+                    guard.recv_frame_into_or_dead(&mut buf, mon)
+                } else {
+                    guard.recv_frame_into(&mut buf)
+                };
+                let hdr = res.map_err(|e| match e {
+                    ShmError::Closed | ShmError::PeerDead => NetError::Closed,
+                    ShmError::Wire(code) => NetError::Wire(code),
+                    ShmError::Io(io_err) => NetError::Io(io_err),
+                })?;
                 Ok(ZepFrame {
                     header: hdr,
                     payload: buf,
@@ -71,6 +97,14 @@ impl ZepTransport for ShmTransport {
             })
             .await
             .map_err(|e| NetError::Transport(format!("shm join: {e}")))?
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, Result<(), NetError>> {
+        let tx = Arc::clone(&self.tx);
+        Box::pin(async move {
+            tx.lock().unwrap_or_else(|e| e.into_inner()).mark_dead();
+            Ok(())
         })
     }
 }

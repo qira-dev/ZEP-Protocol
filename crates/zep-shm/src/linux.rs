@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::io;
 use std::mem::{size_of, MaybeUninit};
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::ptr;
@@ -10,19 +10,25 @@ use zep_wire::{ErrorCode, FrameHeader, HEADER_SIZE};
 
 pub const SHM_MAGIC: u64 = 0x5A45_505F_5348_4D31; // "ZEP_SHM1"
 pub const DEFAULT_RING_SIZE: usize = 8 * 1024 * 1024; // 8 MiB power-of-two ring
+pub const MIN_RING_SIZE: usize = 4096;
+pub const MAX_RING_SIZE: usize = 64 * 1024 * 1024; // 64 MiB hard cap against OOM/mmap DoS
 const CTRL_SIZE: usize = 256;
 const WRAP_SENTINEL: u32 = u32::MAX;
+const REQUIRED_RING_SEALS: libc::c_int =
+    libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
 
 const STATE_ALIVE: u32 = 1;
 const STATE_DEAD: u32 = 3;
 
+/// Shared control-page metadata. Every field is atomic so concurrent access across
+/// `MAP_SHARED` processes through `&RingCtrl` never triggers Rust aliasing/data-race UB.
 #[repr(C, align(64))]
 struct RingMeta {
-    magic: u64,
-    ring_size: u64,
-    epoch: u32,
-    flags: u32,
-    peer_pid: u32,
+    magic: AtomicU64,
+    ring_size: AtomicU64,
+    epoch: AtomicU32,
+    flags: AtomicU32,
+    peer_pid: AtomicU32,
     _pad: [u8; 36],
 }
 
@@ -46,6 +52,8 @@ struct RingCtrl {
     tail: CacheLineU64,
     ctl: CacheLineState,
 }
+
+const _: () = assert!(size_of::<RingCtrl>() == CTRL_SIZE);
 
 #[derive(Debug, Clone, Copy)]
 pub struct PeerCred {
@@ -111,9 +119,15 @@ pub fn send_fds(stream: &UnixStream, fds: &[RawFd; 4]) -> io::Result<()> {
         ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, libc::CMSG_DATA(cmsg), fds_bytes);
     }
 
-    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
     if n < 0 {
         return Err(io::Error::last_os_error());
+    }
+    if n != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short sendmsg for SCM_RIGHTS",
+        ));
     }
     Ok(())
 }
@@ -143,20 +157,51 @@ pub fn recv_fds(stream: &UnixStream) -> io::Result<[RawFd; 4]> {
         ));
     }
 
+    // Collect every received FD into OwnedFd first so any error path closes all received FDs
+    // with zero leak and never touches uninitialized stack memory or closes stdin (fd 0).
+    let mut received: Vec<OwnedFd> = Vec::new();
+    let header_len = unsafe { libc::CMSG_LEN(0) as usize };
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let fds = ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const [RawFd; 4]);
-                return Ok(fds);
+                let cmsg_len = (*cmsg).cmsg_len;
+                if cmsg_len >= header_len {
+                    let payload = cmsg_len - header_len;
+                    let count = payload / size_of::<RawFd>();
+                    let data_ptr = libc::CMSG_DATA(cmsg) as *const RawFd;
+                    for i in 0..count {
+                        let raw = ptr::read_unaligned(data_ptr.add(i));
+                        if raw >= 0 {
+                            received.push(OwnedFd::from_raw_fd(raw));
+                        }
+                    }
+                }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "missing SCM_RIGHTS",
-    ))
+
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SCM_RIGHTS control message truncated (MSG_CTRUNC)",
+        ));
+    }
+
+    if received.len() != 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected exactly 4 SCM_RIGHTS fds, got {}", received.len()),
+        ));
+    }
+
+    let mut it = received.into_iter();
+    let f0 = it.next().unwrap().into_raw_fd();
+    let f1 = it.next().unwrap().into_raw_fd();
+    let f2 = it.next().unwrap().into_raw_fd();
+    let f3 = it.next().unwrap().into_raw_fd();
+    Ok([f0, f1, f2, f3])
 }
 
 pub struct ShmRing {
@@ -166,14 +211,19 @@ pub struct ShmRing {
     total_size: usize,
     ring_size: usize,
     mask: usize,
+    mark_dead_on_drop: bool,
 }
 
 unsafe impl Send for ShmRing {}
 
 impl ShmRing {
     pub fn create(label: &str, ring_size: usize, epoch: u32) -> io::Result<Self> {
-        assert!(ring_size.is_power_of_two() && ring_size >= 4096);
-        assert_eq!(size_of::<RingCtrl>(), CTRL_SIZE);
+        if !(MIN_RING_SIZE..=MAX_RING_SIZE).contains(&ring_size) || !ring_size.is_power_of_two() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ring_size must be a power of two in 4 KiB..=64 MiB",
+            ));
+        }
 
         let cname = CString::new(label)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad label"))?;
@@ -192,8 +242,7 @@ impl ShmRing {
         }
 
         // Seal ring size so a malicious or buggy peer can never shrink/SIGBUS the mapping
-        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, REQUIRED_RING_SEALS) } != 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(fd) };
             return Err(e);
@@ -211,23 +260,58 @@ impl ShmRing {
     }
 
     pub fn attach(fd: RawFd, event_fd: RawFd) -> io::Result<Self> {
-        // Inspect file size safely
-        let mut st: libc::stat = unsafe { MaybeUninit::zeroed().assume_init() };
-        if unsafe { libc::fstat(fd, &mut st) } != 0 {
-            return Err(io::Error::last_os_error());
+        if fd < 0 || event_fd < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative fd"));
         }
-        let total = st.st_size as usize;
-        if total <= CTRL_SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "shm too small"));
-        }
-        let ring_size = total - CTRL_SIZE;
-        if !ring_size.is_power_of_two() {
+        // Take ownership immediately so any validation failure closes both fds cleanly.
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let owned_efd = unsafe { OwnedFd::from_raw_fd(event_fd) };
+
+        // Anti-SIGBUS: verify this is a sealed memfd whose size cannot be shrunk/grown by peer.
+        let seals = unsafe { libc::fcntl(owned_fd.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "ring size not power of two",
+                "shm ring fd does not support sealing (not a memfd)",
             ));
         }
-        Self::map_existing(fd, event_fd, false, ring_size, 0)
+        if (seals & REQUIRED_RING_SEALS) != REQUIRED_RING_SEALS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shm ring fd missing required size seals (SIGBUS risk)",
+            ));
+        }
+
+        // Inspect file type and size safely
+        let mut st: libc::stat = unsafe { MaybeUninit::zeroed().assume_init() };
+        if unsafe { libc::fstat(owned_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shm ring fd is not a regular file",
+            ));
+        }
+        if st.st_size <= CTRL_SIZE as libc::off_t {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shm too small"));
+        }
+        let total = usize::try_from(st.st_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shm size overflow"))?;
+        let ring_size = total - CTRL_SIZE;
+        if !(MIN_RING_SIZE..=MAX_RING_SIZE).contains(&ring_size) || !ring_size.is_power_of_two() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ring size out of bounds or not power of two",
+            ));
+        }
+        Self::map_existing(
+            owned_fd.into_raw_fd(),
+            owned_efd.into_raw_fd(),
+            false,
+            ring_size,
+            0,
+        )
     }
 
     fn map_existing(
@@ -257,13 +341,14 @@ impl ShmRing {
             return Err(e);
         }
 
-        let ring = Self {
+        let mut ring = Self {
             fd,
             event_fd,
             ptr: ptr as *mut u8,
             total_size,
             ring_size,
             mask: ring_size - 1,
+            mark_dead_on_drop: false,
         };
 
         if init_ctrl {
@@ -272,11 +357,11 @@ impl ShmRing {
                     ring.ptr as *mut RingCtrl,
                     RingCtrl {
                         meta: RingMeta {
-                            magic: SHM_MAGIC,
-                            ring_size: ring_size as u64,
-                            epoch,
-                            flags: 0,
-                            peer_pid: std::process::id(),
+                            magic: AtomicU64::new(SHM_MAGIC),
+                            ring_size: AtomicU64::new(ring_size as u64),
+                            epoch: AtomicU32::new(epoch),
+                            flags: AtomicU32::new(0),
+                            peer_pid: AtomicU32::new(std::process::id()),
                             _pad: [0u8; 36],
                         },
                         head: CacheLineU64 {
@@ -297,11 +382,14 @@ impl ShmRing {
             }
         } else {
             let ctrl = ring.ctrl();
-            if ctrl.meta.magic != SHM_MAGIC || ctrl.meta.ring_size as usize != ring_size {
+            if ctrl.meta.magic.load(Ordering::Acquire) != SHM_MAGIC
+                || ctrl.meta.ring_size.load(Ordering::Acquire) as usize != ring_size
+            {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "bad shm magic"));
             }
         }
 
+        ring.mark_dead_on_drop = true;
         Ok(ring)
     }
 
@@ -310,11 +398,11 @@ impl ShmRing {
     }
 
     pub fn epoch(&self) -> u32 {
-        self.ctrl().meta.epoch
+        self.ctrl().meta.epoch.load(Ordering::Acquire)
     }
 
     pub fn peer_pid(&self) -> u32 {
-        self.ctrl().meta.peer_pid
+        self.ctrl().meta.peer_pid.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -364,12 +452,23 @@ impl ShmRing {
     }
 
     pub fn push_frame(&self, header: &FrameHeader, payload: &[u8]) -> io::Result<()> {
-        debug_assert_eq!(header.payload_len as usize, payload.len());
-        let aligned_len = (HEADER_SIZE + payload.len() + 7) & !7;
-        if aligned_len + 8 > self.ring_size {
+        if header.payload_len as usize != payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "frame larger than shm ring",
+                "header payload_len does not match payload slice length",
+            ));
+        }
+        let aligned_len = HEADER_SIZE
+            .checked_add(payload.len())
+            .and_then(|v| v.checked_add(7))
+            .map(|v| v & !7)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame size overflow"))?;
+        // Require aligned_len <= ring_size / 2 so wraparound padding (remaining < aligned_len)
+        // plus aligned_len is ALWAYS strictly less than ring_size and can never permanently deadlock.
+        if aligned_len > self.ring_size / 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame exceeds half of shm ring capacity",
             ));
         }
 
@@ -382,6 +481,12 @@ impl ShmRing {
         } else {
             (false, aligned_len, pos)
         };
+        if needed > self.ring_size || (wrap && pos + size_of::<u32>() > self.ring_size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt shm head alignment",
+            ));
+        }
 
         let mut spins = 0u32;
         loop {
@@ -390,6 +495,12 @@ impl ShmRing {
             }
             let tail = ctrl.tail.val.load(Ordering::Acquire);
             let used = head.wrapping_sub(tail) as usize;
+            if used > self.ring_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt shm tail exceeds ring bounds",
+                ));
+            }
             if self.ring_size - used >= needed {
                 break;
             }
@@ -522,8 +633,15 @@ impl ShmRing {
             }
 
             let avail = head.wrapping_sub(tail) as usize;
+            if avail > self.ring_size {
+                return Err(ShmError::Wire(ErrorCode::DecodeError));
+            }
             let pos = (tail as usize) & self.mask;
             let data = self.data_ptr();
+
+            if pos + size_of::<u32>() > self.ring_size {
+                return Err(ShmError::Wire(ErrorCode::DecodeError));
+            }
 
             // Check wrap sentinel
             let first_u32 = unsafe { ptr::read_unaligned(data.add(pos) as *const u32) };
@@ -576,6 +694,9 @@ impl ShmRing {
 
 impl Drop for ShmRing {
     fn drop(&mut self) {
+        if self.mark_dead_on_drop {
+            self.mark_dead();
+        }
         unsafe {
             libc::munmap(self.ptr as *mut libc::c_void, self.total_size);
             libc::close(self.fd);
@@ -697,14 +818,23 @@ impl ShmChannel {
     /// Client-side bootstrap: receives sealed memfd + eventfd FDs via SCM_RIGHTS.
     pub fn connect_over_unix(stream: &UnixStream, epoch: u32) -> io::Result<Self> {
         let [tx_fd, tx_efd, rx_fd, rx_efd] = recv_fds(stream)?;
+        // Guard rx FDs so if attaching tx fails, rx FDs are never leaked.
+        let rx_fd_guard = unsafe { OwnedFd::from_raw_fd(rx_fd) };
+        let rx_efd_guard = unsafe { OwnedFd::from_raw_fd(rx_efd) };
         let tx = ShmRing::attach(tx_fd, tx_efd)?;
-        let rx = ShmRing::attach(rx_fd, rx_efd)?;
+        let rx = ShmRing::attach(rx_fd_guard.into_raw_fd(), rx_efd_guard.into_raw_fd())?;
         Ok(Self {
             tx,
             rx,
             seq: 0,
             epoch,
         })
+    }
+
+    /// Splits the bidirectional SHM channel into independent send and receive halves so
+    /// concurrent writers and readers never deadlock on a shared channel lock.
+    pub fn split(self) -> (ShmSender, ShmReceiver) {
+        (ShmSender { tx: self.tx }, ShmReceiver { rx: self.rx })
     }
 
     pub fn next_seq(&mut self) -> u64 {
@@ -728,16 +858,10 @@ impl ShmChannel {
         stream_id: u32,
         payload: &[u8],
     ) -> io::Result<u64> {
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "payload exceeds u32::MAX"))?;
         let seq = self.next_seq();
-        let hdr = FrameHeader::new(
-            opcode,
-            flags,
-            lane,
-            stream_id,
-            payload.len() as u32,
-            seq,
-            self.epoch,
-        );
+        let hdr = FrameHeader::new(opcode, flags, lane, stream_id, payload_len, seq, self.epoch);
         self.tx.push_frame(&hdr, payload)?;
         Ok(seq)
     }
@@ -755,9 +879,44 @@ impl ShmChannel {
     }
 }
 
-impl Drop for ShmChannel {
-    fn drop(&mut self) {
+/// Independent TX half of a split [`ShmChannel`].
+pub struct ShmSender {
+    tx: ShmRing,
+}
+
+impl ShmSender {
+    pub fn send_raw_frame(&self, header: &FrameHeader, payload: &[u8]) -> io::Result<()> {
+        self.tx.push_frame(header, payload)
+    }
+
+    pub fn mark_dead(&self) {
         self.tx.mark_dead();
+    }
+}
+
+/// Independent RX half of a split [`ShmChannel`].
+pub struct ShmReceiver {
+    rx: ShmRing,
+}
+
+impl ShmReceiver {
+    pub fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<FrameHeader, ShmError> {
+        self.rx.pop_frame_into(buf)
+    }
+
+    pub fn recv_frame_into_or_dead(
+        &self,
+        buf: &mut Vec<u8>,
+        peer: &PidMonitor,
+    ) -> Result<FrameHeader, ShmError> {
+        self.rx.pop_frame_into_with_pidfd(buf, peer)
+    }
+
+    pub fn peer_pid(&self) -> u32 {
+        self.rx.peer_pid()
+    }
+
+    pub fn mark_dead(&self) {
         self.rx.mark_dead();
     }
 }
@@ -804,5 +963,61 @@ mod tests {
             assert_eq!(u32::from_le_bytes(resp[0..4].try_into().unwrap()), i);
         }
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn audit_regression_attach_rejects_unsealed_memfd_and_bad_sizes() {
+        let cname = CString::new("unsealed_ring").unwrap();
+        let raw_fd = unsafe {
+            libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        assert!(raw_fd >= 0);
+        assert_eq!(
+            unsafe { libc::ftruncate(raw_fd, (CTRL_SIZE + 4096) as libc::off_t) },
+            0
+        );
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd >= 0);
+
+        // Must refuse unsealed memfd (anti-SIGBUS) and close both fds cleanly.
+        let err = ShmRing::attach(raw_fd, efd).err().expect("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("seals"));
+
+        // Creating an oversized or non-power-of-two ring returns Err instead of panicking.
+        assert!(ShmRing::create("too_big", MAX_RING_SIZE * 2, 1).is_err());
+        assert!(ShmRing::create("bad_pow2", 5000, 1).is_err());
+    }
+
+    #[test]
+    fn audit_regression_push_frame_rejects_over_half_ring_and_hostile_tail() {
+        let ring = ShmRing::create("audit_push", 4096, 1).unwrap();
+        // > half ring (2048B) must be rejected immediately so wraparound can never deadlock.
+        let big = vec![0xABu8; 2048];
+        let big_hdr = FrameHeader::new(Opcode::Data, 0, Lane::ToolCall, 1, big.len() as u32, 1, 1);
+        let err = ring.push_frame(&big_hdr, &big).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Corrupt tail so `head - tail > ring_size`: must return InvalidData, never panic/underflow.
+        ring.ctrl()
+            .tail
+            .val
+            .store(u64::MAX - 10_000, Ordering::SeqCst);
+        let small = b"hi";
+        let small_hdr = FrameHeader::new(Opcode::Data, 0, Lane::ToolCall, 1, 2, 2, 1);
+        let err = ring.push_frame(&small_hdr, small).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn audit_regression_recv_fds_rejects_short_scm_rights_without_closing_fd0() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd >= 0);
+        let owned = unsafe { OwnedFd::from_raw_fd(efd) };
+        crate::slab::send_fd_with_bytes(&a, owned.as_raw_fd(), b"Z").unwrap();
+        let err = recv_fds(&b).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("expected exactly 4"));
     }
 }

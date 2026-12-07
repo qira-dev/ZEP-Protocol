@@ -20,7 +20,8 @@ use zep_llm::{
     ZepAgentLoop,
 };
 use zep_net::{
-    default_services_dir, discover_local_services, ZepDiscoveryManifest, WELL_KNOWN_PATH,
+    decode_hex32, decode_hex_vec, default_services_dir, discover_local_services,
+    exchange_token_http, fetch_well_known, TokenExchangeRequest, ZepClient, WELL_KNOWN_PATH,
 };
 use zep_sec::{sign_approval, AuthorityKeypair, CapabilityScope, CapabilityToken};
 use zep_wire::{MediaType, HEADER_SIZE, MAX_FRAME_PAYLOAD, ZEP_VERSION};
@@ -31,18 +32,86 @@ fn print_usage() {
          \n\
          USAGE:\n\
            zep info\n\
-           zep conformance\n\
+           zep conformance [--target <http://...|https://...>] [--grant <secret>] [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep bench [--sec-only]\n\
            zep daemon [--id <name>] [--root <dir>] [--http <addr>] [--quic <addr>] [--wss <addr>]\n\
-           zep discover [--local] [--url <http://host:port>]\n\
-           zep call <capability> [arg] [--root <dir>]\n\
+                      [--shm <sock>] [--wal-dir <dir>] [--approval-caps 6,7,8] [--owner-approval-pubkey <hex>]\n\
+                      [--enable-0rtt] [--allow-remote-token-exchange] [--write-cert <der>] [--no-local-reg]\n\
+           zep discover [--local] [--url <http://...|https://...>] [--cert <der>]\n\
+           zep call <capability> [arg] [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
+                    [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep chat --provider <gemini|anthropic|openai|ollama> --model <name> --prompt <text>\n\
-                    [--root <dir>] [--base-url <url>] [--progressive|--direct] [--auto-approve]\n\
+                    [--root <dir>] [--url <http://...|https://...>] [--grant <secret>] [--cert <der>]\n\
+                    [--transport <quic|wss|shm>] [--base-url <url>] [--progressive|--direct] [--auto-approve]\n\
            zep mcp-bridge [--root <dir>]\n\
-           zep mint-token [--caps 1,2,3] [--prefix /path] [--ttl 3600]\n\
+           zep mint-token [--caps 1,2,3] [--prefix /path] [--ttl 3600] [--subject-pubkey <hex>]\n\
+                          [--no-delegatable] [--show-holder-secret]\n\
+           zep attenuate-token --token <hex> --holder-key <64-hex> --next-subject <64-hex>\n\
+                               [--caps 1,2] [--prefix /sub] [--timeout <ms>] [--rate <rps>] [--ttl <secs>] [--delegatable]\n\
            zep import-manifest <file.json>\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn load_optional_cert(path: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+    match path {
+        Some(p) => fs::read(p)
+            .map(Some)
+            .map_err(|e| format!("failed to read --cert '{p}': {e}")),
+        None => Ok(None),
+    }
+}
+
+async fn connect_remote_zep_client(
+    url: &str,
+    grant: Option<&str>,
+    cert_der: Option<&[u8]>,
+    preferred_transport: Option<&str>,
+    requested_caps: Vec<u32>,
+) -> Result<ZepClient, String> {
+    let manifest = fetch_well_known(url, cert_der)
+        .await
+        .map_err(|e| format!("discovery failed for '{url}': {e}"))?;
+    if manifest.signature_hex.is_some() {
+        manifest
+            .verify_signature()
+            .map_err(|e| format!("manifest signature invalid: {e}"))?;
+    }
+    let secret = grant
+        .map(ToOwned::to_owned)
+        .or_else(|| env::var("ZEP_OWNER_GRANT").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("remote execution requires --grant <secret> or ZEP_OWNER_GRANT env var")?;
+
+    let holder = AuthorityKeypair::generate();
+    let token_url = manifest
+        .auth
+        .as_ref()
+        .map(|a| a.token_exchange_url.as_str())
+        .unwrap_or(url);
+    let tok_resp = exchange_token_http(
+        token_url,
+        &TokenExchangeRequest {
+            grant_type: "owner_grant".into(),
+            credential: secret,
+            subject_pubkey_hex: hex_encode(&holder.public_bytes()),
+            requested_caps,
+            requested_prefixes: vec![],
+            ttl_secs: Some(600),
+        },
+        cert_der,
+    )
+    .await
+    .map_err(|e| format!("token exchange failed: {e}"))?;
+
+    let tok_bytes = decode_hex_vec(&tok_resp.token_hex).map_err(|e| e.to_string())?;
+    let noise_pub = manifest.noise_pubkey_bytes().map_err(|e| e.to_string())?;
+    let uri = conformance::select_transport_uri(&manifest.transports, preferred_transport)
+        .ok_or("remote manifest advertised no matching transport")?;
+
+    ZepClient::connect_uri(&uri, noise_pub, &holder, &tok_bytes, cert_der)
+        .await
+        .map_err(|e| format!("failed to connect via '{uri}': {e}"))
 }
 
 fn cmd_info() {
@@ -62,12 +131,55 @@ fn cmd_info() {
         "  Max Payload  : {} MiB per frame (zero Base64)",
         MAX_FRAME_PAYLOAD / (1024 * 1024)
     );
-    println!("  Transports   : zep+shm:// (Linux memfd+F_SEAL_WRITE / POSIX shm_open), zep+quic:// (0-RTT), zep+wss://");
-    println!("  Discovery    : /.well-known/zep.json + $XDG_RUNTIME_DIR/zep/services.d + POST /zep/token");
-    println!("  Security     : Noise_IK/XX E2EE + Ed25519 zep-cap + BLAKE3 pinning + Ed25519 Human Approval");
+    println!("  Transports   : zep+shm:// (Linux memfd+F_SEAL_WRITE / POSIX shm_open), zep+quic:// (TLS 1.3), zep+wss://");
+    println!("  Discovery    : /.well-known/zep.json (Ed25519 signed) + $XDG_RUNTIME_DIR/zep/services.d + POST /zep/token");
+    println!("  Security     : Noise_IK/XX E2EE + ZPOP Ed25519 zep-cap + BLAKE3 pinning + Session-Bound Approval");
     println!("  LLM Drivers  : Zero-MCP direct drivers for Gemini, Anthropic Claude, OpenAI, and Ollama/vLLM");
     println!("  Polyglot     : Rust, Python (zep_protocol + libzep), TypeScript/Node (@qira-dev/zep-protocol), C11 (zep.h)");
     println!("  PC Worker    : 13 native PC-Control tools + ping (sandboxed, zero unsafe)");
+}
+
+async fn cmd_conformance(args: &[String]) -> Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut grant: Option<String> = None;
+    let mut cert_path: Option<String> = None;
+    let mut transport: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" if i + 1 < args.len() => {
+                target = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--grant" if i + 1 < args.len() => {
+                grant = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cert" if i + 1 < args.len() => {
+                cert_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--transport" if i + 1 < args.len() => {
+                transport = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if let Some(url) = target {
+        let cert = load_optional_cert(cert_path.as_deref())?;
+        conformance::run_remote_conformance(
+            &url,
+            grant.as_deref(),
+            cert.as_deref(),
+            transport.as_deref(),
+        )
+        .await
+    } else {
+        conformance::run_conformance_suite().await
+    }
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
@@ -107,13 +219,44 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let mut root_dir = env::current_dir().map_err(|e| e.to_string())?;
     let mut quic_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
     let mut wss_addr: SocketAddr = "127.0.0.1:8443".parse().unwrap();
     let mut http_addr: SocketAddr = "127.0.0.1:8820".parse().unwrap();
     let mut server_id = "pc-control".to_owned();
-    let grant = env::var("ZEP_OWNER_GRANT").unwrap_or_else(|_| "zep-local-dev-grant".to_owned());
+    let mut register_local = true;
+    let mut enable_0rtt = false;
+    let mut allow_remote_token_exchange = false;
+    let mut approval_required_caps: Vec<u32> = Vec::new();
+    let mut owner_approval_pubkey: Option<[u8; 32]> = None;
+    let mut shm_socket_path: Option<PathBuf> = None;
+    let mut wal_dir: Option<PathBuf> = None;
+    let mut write_cert_path: Option<PathBuf> = None;
+
+    let (grant, ephemeral_grant) = match env::var("ZEP_OWNER_GRANT") {
+        Ok(v) if !v.trim().is_empty() => (v, false),
+        _ => {
+            let mut secret = [0u8; 32];
+            zep_sec::random_bytes(&mut secret);
+            (hex_encode(&secret), true)
+        }
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -144,6 +287,49 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
                 server_id = args[i + 1].clone();
                 i += 2;
             }
+            "--approval-caps" if i + 1 < args.len() => {
+                approval_required_caps = args[i + 1]
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| {
+                        s.trim()
+                            .parse::<u32>()
+                            .map_err(|e| format!("bad cap id '{s}': {e}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                i += 2;
+            }
+            "--owner-approval-pubkey" if i + 1 < args.len() => {
+                owner_approval_pubkey = Some(
+                    decode_hex32(&args[i + 1])
+                        .map_err(|e| format!("invalid --owner-approval-pubkey: {e}"))?,
+                );
+                i += 2;
+            }
+            "--shm" if i + 1 < args.len() => {
+                shm_socket_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--wal-dir" if i + 1 < args.len() => {
+                wal_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--write-cert" if i + 1 < args.len() => {
+                write_cert_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--enable-0rtt" => {
+                enable_0rtt = true;
+                i += 1;
+            }
+            "--allow-remote-token-exchange" => {
+                allow_remote_token_exchange = true;
+                i += 1;
+            }
+            "--no-local-reg" => {
+                register_local = false;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -154,35 +340,64 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         quic_addr,
         wss_addr,
         http_addr,
-        services_dir: Some(default_services_dir()),
+        services_dir: register_local.then(default_services_dir),
         owner_grant_secret: grant,
-        owner_approval_pubkey: None,
-        approval_required_caps: Vec::new(),
+        owner_approval_pubkey,
+        approval_required_caps,
+        enable_0rtt,
+        allow_remote_token_exchange,
+        shm_socket_path,
+        wal_dir,
     };
 
     let daemon = RunningDaemon::start(cfg)
         .await
         .map_err(|e| format!("zep daemon failed to start: {e}"))?;
 
+    if let Some(ref cert_path) = write_cert_path {
+        fs::write(cert_path, &daemon.cert.cert_der)
+            .map_err(|e| format!("failed to write --write-cert: {e}"))?;
+    }
+
     println!("zepd v{} ONLINE", env!("CARGO_PKG_VERSION"));
     println!("  Discovery : http://{}{WELL_KNOWN_PATH}", daemon.http_addr);
-    println!("  QUIC 0-RTT: zep+quic://{}", daemon.quic_addr);
+    println!("  QUIC TLS  : zep+quic://{}", daemon.quic_addr);
     println!("  WSS TLS   : zep+wss://{}/zep", daemon.wss_addr);
+    if let Some(ref shm) = daemon.shm_socket_path {
+        println!("  SHM IPC   : zep+shm://{}", shm.display());
+    }
+    if let Some(ref cert_path) = write_cert_path {
+        println!("  TLS Cert  : {}", cert_path.display());
+    }
+    if ephemeral_grant {
+        eprintln!(
+            "  Notice    : ZEP_OWNER_GRANT was unset; generated an ephemeral CSPRNG grant secret."
+        );
+    }
     println!("  Press Ctrl+C to shut down cleanly.");
+    let _ = io::stdout().flush();
 
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
     daemon.shutdown().await;
+    if let Some(ref cert_path) = write_cert_path {
+        let _ = fs::remove_file(cert_path);
+    }
     Ok(())
 }
 
 async fn cmd_discover(args: &[String]) -> Result<(), String> {
     let mut url: Option<String> = None;
+    let mut cert_path: Option<String> = None;
     let mut local = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--url" if i + 1 < args.len() => {
                 url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cert" if i + 1 < args.len() => {
+                cert_path = Some(args[i + 1].clone());
                 i += 2;
             }
             "--local" => {
@@ -219,13 +434,24 @@ async fn cmd_discover(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(u) = url {
-        let raw = fetch_well_known_http(&u).await?;
-        let manifest =
-            ZepDiscoveryManifest::from_json(&raw).map_err(|e| format!("invalid manifest: {e}"))?;
+        let cert = load_optional_cert(cert_path.as_deref())?;
+        let manifest = fetch_well_known(&u, cert.as_deref())
+            .await
+            .map_err(|e| format!("remote discovery failed: {e}"))?;
+        let sig_note = match manifest.signature_hex {
+            Some(_) => {
+                manifest
+                    .verify_signature()
+                    .map_err(|e| format!("manifest signature invalid: {e}"))?;
+                "VERIFIED (Ed25519)"
+            }
+            None => "UNSIGNED",
+        };
         println!(
             "Remote ZEP service: {} (v{})",
             manifest.server_id, manifest.zep_version
         );
+        println!("  Signature: {sig_note}");
         println!("  Codecs   : {:?}", manifest.codecs);
         println!("  Noise PK : {}..", &manifest.noise_static_pubkey[..16]);
         println!("  Root PK  : {}..", &manifest.root_authority_pubkey[..16]);
@@ -236,64 +462,96 @@ async fn cmd_discover(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn fetch_well_known_http(base_url: &str) -> Result<String, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let trimmed = base_url
-        .trim_end_matches('/')
-        .strip_prefix("http://")
-        .ok_or("zep discover --url currently supports http://host:port endpoints")?;
-    let (host_port, prefix) = match trimmed.find('/') {
-        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
-        None => (trimmed, ""),
-    };
-    let path = if prefix.ends_with(WELL_KNOWN_PATH) {
-        prefix.to_owned()
-    } else {
-        format!("{prefix}{WELL_KNOWN_PATH}")
-    };
-    let mut stream = tokio::net::TcpStream::connect(host_port)
-        .await
-        .map_err(|e| format!("connect {host_port}: {e}"))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| e.to_string())?;
-    let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
-    let (_, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or("malformed HTTP response")?;
-    Ok(body.to_owned())
-}
-
-fn cmd_call(args: &[String]) -> Result<(), String> {
+async fn cmd_call(args: &[String]) -> Result<(), String> {
     let mut root = env::current_dir()
         .map_err(|e| e.to_string())?
         .to_string_lossy()
         .into_owned();
+    let mut url: Option<String> = None;
+    let mut grant: Option<String> = None;
+    let mut cert_path: Option<String> = None;
+    let mut transport: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--root" && i + 1 < args.len() {
-            root = args[i + 1].clone();
-            i += 2;
-        } else {
-            positional.push(args[i].clone());
-            i += 1;
+        match args[i].as_str() {
+            "--root" if i + 1 < args.len() => {
+                root = args[i + 1].clone();
+                i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--grant" if i + 1 < args.len() => {
+                grant = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cert" if i + 1 < args.len() => {
+                cert_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--transport" if i + 1 < args.len() => {
+                transport = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
         }
     }
-    let cap_name = positional
-        .first()
-        .ok_or("usage: zep call <capability> [arg] [--root <dir>]")?;
+    let cap_name = positional.first().ok_or(
+        "usage: zep call <capability> [arg] [--root <dir>] [--url <http://...|https://...>]",
+    )?;
     let arg_bytes = positional
         .get(1)
         .map(|s| s.as_bytes().to_vec())
         .unwrap_or_default();
+
+    if let Some(remote_url) = url {
+        let cert = load_optional_cert(cert_path.as_deref())?;
+        let mut client = connect_remote_zep_client(
+            &remote_url,
+            grant.as_deref(),
+            cert.as_deref(),
+            transport.as_deref(),
+            (1..=14).collect(),
+        )
+        .await?;
+        let idx = client
+            .cap_index()
+            .await
+            .map_err(|e| format!("remote CAP_INDEX failed: {e}"))?;
+        let entry = idx
+            .entries
+            .iter()
+            .find(|e| e.name == *cap_name)
+            .ok_or_else(|| {
+                let names: Vec<_> = idx.entries.iter().map(|e| e.name.as_str()).collect();
+                format!(
+                    "unknown remote capability '{cap_name}'; available: {}",
+                    names.join(", ")
+                )
+            })?
+            .clone();
+        let res = client
+            .exec(entry.cap_id, entry.schema_blake3, arg_bytes, 0)
+            .await
+            .map_err(|e| format!("remote EXEC failed: {e}"))?;
+        let _ = client.close().await;
+        if let Ok(text) = std::str::from_utf8(&res.body) {
+            println!("{text}");
+        } else {
+            let preview = hex_encode(&res.body[..res.body.len().min(16)]);
+            println!(
+                "[binary result] status={} bytes={} head_hex={preview}",
+                res.status,
+                res.body.len()
+            );
+        }
+        return Ok(());
+    }
 
     let worker = PcNativeWorker::new(&root);
     let idx = worker.registry().index_payload();
@@ -342,6 +600,10 @@ async fn cmd_chat(args: &[String]) -> Result<(), String> {
         .to_string_lossy()
         .into_owned();
     let mut base_url: Option<String> = None;
+    let mut remote_url: Option<String> = None;
+    let mut grant: Option<String> = None;
+    let mut cert_path: Option<String> = None;
+    let mut transport: Option<String> = None;
     let mut mode = ProjectionMode::default();
     let mut auto_approve = false;
 
@@ -366,6 +628,22 @@ async fn cmd_chat(args: &[String]) -> Result<(), String> {
             }
             "--base-url" if i + 1 < args.len() => {
                 base_url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                remote_url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--grant" if i + 1 < args.len() => {
+                grant = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cert" if i + 1 < args.len() => {
+                cert_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--transport" if i + 1 < args.len() => {
+                transport = Some(args[i + 1].clone());
                 i += 2;
             }
             "--progressive" => {
@@ -410,9 +688,10 @@ async fn cmd_chat(args: &[String]) -> Result<(), String> {
             if base_url.is_none() {
                 base_url = Some("http://127.0.0.1:11434".to_owned());
             }
+            // Never exfiltrate OPENAI_API_KEY to a local/custom Ollama endpoint!
             (
                 LlmProvider::OpenAi,
-                env::var("OPENAI_API_KEY").unwrap_or_default(),
+                env::var("OLLAMA_API_KEY").unwrap_or_default(),
             )
         }
         other => {
@@ -430,6 +709,19 @@ async fn cmd_chat(args: &[String]) -> Result<(), String> {
     });
     let worker = PcNativeWorker::new(&root);
     let mut agent = ZepAgentLoop::new(driver, worker, mode);
+
+    if let Some(url) = remote_url {
+        let cert = load_optional_cert(cert_path.as_deref())?;
+        let client = connect_remote_zep_client(
+            &url,
+            grant.as_deref(),
+            cert.as_deref(),
+            transport.as_deref(),
+            (1..=14).collect(),
+        )
+        .await?;
+        agent = agent.with_remote_client(client).await?;
+    }
 
     if auto_approve {
         let owner = AuthorityKeypair::generate();
@@ -498,30 +790,38 @@ fn cmd_mcp_bridge(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
-        let resp = bridge.handle_jsonrpc(&req);
-        writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
+        if let Some(resp) = bridge.handle_jsonrpc_opt(&req) {
+            writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
+}
+
+fn parse_u32_csv(s: &str) -> Result<Vec<u32>, String> {
+    s.split(',')
+        .filter(|x| !x.trim().is_empty())
+        .map(|x| {
+            x.trim()
+                .parse::<u32>()
+                .map_err(|e| format!("bad cap_id '{x}': {e}"))
+        })
+        .collect()
 }
 
 fn cmd_mint_token(args: &[String]) -> Result<(), String> {
     let mut caps: Vec<u32> = vec![1, 2, 3];
     let mut prefixes: Vec<String> = Vec::new();
     let mut ttl: u64 = 3600;
+    let mut subject_override: Option<[u8; 32]> = None;
+    let mut delegatable = true;
+    let mut show_holder_secret = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--caps" if i + 1 < args.len() => {
-                caps = args[i + 1]
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        s.parse::<u32>()
-                            .map_err(|e| format!("bad cap_id '{s}': {e}"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                caps = parse_u32_csv(&args[i + 1])?;
                 i += 2;
             }
             "--prefix" if i + 1 < args.len() => {
@@ -534,6 +834,21 @@ fn cmd_mint_token(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("bad ttl: {e}"))?;
                 i += 2;
             }
+            "--subject-pubkey" if i + 1 < args.len() => {
+                subject_override = Some(
+                    decode_hex32(&args[i + 1])
+                        .map_err(|e| format!("invalid --subject-pubkey: {e}"))?,
+                );
+                i += 2;
+            }
+            "--no-delegatable" => {
+                delegatable = false;
+                i += 1;
+            }
+            "--show-holder-secret" => {
+                show_holder_secret = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -544,16 +859,17 @@ fn cmd_mint_token(args: &[String]) -> Result<(), String> {
         .as_secs();
     let root = AuthorityKeypair::generate();
     let holder = AuthorityKeypair::generate();
+    let subject_pub = subject_override.unwrap_or_else(|| holder.public_bytes());
     let tok = CapabilityToken::mint(
         &root,
-        holder.public_bytes(),
+        subject_pub,
         CapabilityScope {
-            cap_ids: caps.clone(),
-            path_prefixes: prefixes.clone(),
+            cap_ids: caps,
+            path_prefixes: prefixes,
             max_timeout_ms: 10_000,
             max_rate_per_sec: 100,
             expires_at_unix: now + ttl,
-            delegatable: true,
+            delegatable,
         },
     );
     let encoded = tok.encode();
@@ -563,11 +879,150 @@ fn cmd_mint_token(args: &[String]) -> Result<(), String> {
 
     println!("root_pubkey   : {}", hex_encode(&root.public_bytes()));
     println!("subject_pubkey: {}", hex_encode(&verified.subject_pubkey));
+    if show_holder_secret && subject_override.is_none() {
+        println!("holder_secret : {}", hex_encode(&holder.to_secret_bytes()));
+    }
     println!("caps          : {:?}", verified.effective_scope.cap_ids);
     println!(
         "path_prefixes : {:?}",
         verified.effective_scope.path_prefixes
     );
+    println!("delegatable   : {}", verified.effective_scope.delegatable);
+    println!(
+        "expires_unix  : {}",
+        verified.effective_scope.expires_at_unix
+    );
+    println!("token_bytes   : {} B", encoded.len());
+    println!("token_hex     : {}", hex_encode(&encoded));
+    Ok(())
+}
+
+fn cmd_attenuate_token(args: &[String]) -> Result<(), String> {
+    let mut token_hex: Option<String> = None;
+    let mut holder_key_hex: Option<String> = None;
+    let mut next_subject_hex: Option<String> = None;
+    let mut caps_override: Option<Vec<u32>> = None;
+    let mut prefixes_override: Vec<String> = Vec::new();
+    let mut timeout_override: Option<u32> = None;
+    let mut rate_override: Option<u32> = None;
+    let mut ttl_override: Option<u64> = None;
+    let mut delegatable = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--token" if i + 1 < args.len() => {
+                token_hex = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--holder-key" if i + 1 < args.len() => {
+                holder_key_hex = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--next-subject" if i + 1 < args.len() => {
+                next_subject_hex = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--caps" if i + 1 < args.len() => {
+                caps_override = Some(parse_u32_csv(&args[i + 1])?);
+                i += 2;
+            }
+            "--prefix" if i + 1 < args.len() => {
+                prefixes_override.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--timeout" if i + 1 < args.len() => {
+                timeout_override = Some(
+                    args[i + 1]
+                        .parse::<u32>()
+                        .map_err(|e| format!("bad --timeout: {e}"))?,
+                );
+                i += 2;
+            }
+            "--rate" if i + 1 < args.len() => {
+                rate_override = Some(
+                    args[i + 1]
+                        .parse::<u32>()
+                        .map_err(|e| format!("bad --rate: {e}"))?,
+                );
+                i += 2;
+            }
+            "--ttl" if i + 1 < args.len() => {
+                ttl_override = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|e| format!("bad --ttl: {e}"))?,
+                );
+                i += 2;
+            }
+            "--delegatable" => {
+                delegatable = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let tok_hex = token_hex.ok_or(
+        "usage: zep attenuate-token --token <hex> --holder-key <64-hex> --next-subject <64-hex> [--caps 1,2] [--prefix /sub] [--ttl 300]",
+    )?;
+    let key_hex = holder_key_hex.ok_or("missing --holder-key <64-hex>")?;
+    let next_hex = next_subject_hex.ok_or("missing --next-subject <64-hex>")?;
+
+    let tok_bytes = decode_hex_vec(&tok_hex).map_err(|e| format!("invalid --token hex: {e}"))?;
+    let holder_secret =
+        decode_hex32(&key_hex).map_err(|e| format!("invalid --holder-key hex: {e}"))?;
+    let next_subject =
+        decode_hex32(&next_hex).map_err(|e| format!("invalid --next-subject hex: {e}"))?;
+
+    let parent_tok =
+        CapabilityToken::decode(&tok_bytes).map_err(|e| format!("decode token: {e}"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let parent_verified = parent_tok
+        .verify_chain(&parent_tok.issuer_pubkey, now)
+        .map_err(|e| format!("parent token verification failed: {e}"))?;
+    let parent_scope = &parent_verified.effective_scope;
+
+    let narrowed_scope = CapabilityScope {
+        cap_ids: caps_override.unwrap_or_else(|| parent_scope.cap_ids.clone()),
+        path_prefixes: if prefixes_override.is_empty() {
+            parent_scope.path_prefixes.clone()
+        } else {
+            prefixes_override
+        },
+        max_timeout_ms: timeout_override
+            .map(|t| t.min(parent_scope.max_timeout_ms))
+            .unwrap_or(parent_scope.max_timeout_ms),
+        max_rate_per_sec: rate_override
+            .map(|r| r.min(parent_scope.max_rate_per_sec))
+            .unwrap_or(parent_scope.max_rate_per_sec),
+        expires_at_unix: ttl_override
+            .map(|t| now.saturating_add(t).min(parent_scope.expires_at_unix))
+            .unwrap_or(parent_scope.expires_at_unix),
+        delegatable,
+    };
+
+    let holder_kp = AuthorityKeypair::from_secret_bytes(holder_secret);
+    let attenuated = parent_tok
+        .attenuate(&holder_kp, narrowed_scope, next_subject)
+        .map_err(|e| format!("attenuation failed: {e}"))?;
+    let encoded = attenuated.encode();
+    let verified = CapabilityToken::decode(&encoded)
+        .and_then(|t| t.verify_chain(&attenuated.issuer_pubkey, now))
+        .map_err(|e| format!("attenuated chain verification failed: {e}"))?;
+
+    println!("root_pubkey   : {}", hex_encode(&attenuated.issuer_pubkey));
+    println!("subject_pubkey: {}", hex_encode(&verified.subject_pubkey));
+    println!("hops          : {}", attenuated.attenuations.len());
+    println!("caps          : {:?}", verified.effective_scope.cap_ids);
+    println!(
+        "path_prefixes : {:?}",
+        verified.effective_scope.path_prefixes
+    );
+    println!("delegatable   : {}", verified.effective_scope.delegatable);
     println!(
         "expires_unix  : {}",
         verified.effective_scope.expires_at_unix
@@ -629,14 +1084,15 @@ async fn main() {
             cmd_info();
             Ok(())
         }
-        "conformance" => conformance::run_conformance_suite().await,
+        "conformance" => cmd_conformance(&args[2..]).await,
         "bench" => cmd_bench(&args[2..]),
         "daemon" => cmd_daemon(&args[2..]).await,
         "discover" => cmd_discover(&args[2..]).await,
-        "call" => cmd_call(&args[2..]),
+        "call" => cmd_call(&args[2..]).await,
         "chat" => cmd_chat(&args[2..]).await,
         "mcp-bridge" => cmd_mcp_bridge(&args[2..]),
         "mint-token" => cmd_mint_token(&args[2..]),
+        "attenuate-token" => cmd_attenuate_token(&args[2..]),
         "import-manifest" => cmd_import_manifest(&args[2..]),
         _ => {
             print_usage();

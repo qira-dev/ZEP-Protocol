@@ -3,11 +3,22 @@
 use crate::SecError;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use rand_core::OsRng;
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zep_wire::{flags, FrameHeader, Lane, Opcode};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Fills `dst` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn random_bytes(dst: &mut [u8]) {
+    getrandom::fill(dst).expect("OS CSPRNG unavailable");
+}
+
+/// Returns a cryptographically secure random `u64` from the OS CSPRNG.
+pub fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    random_bytes(&mut b);
+    u64::from_le_bytes(b)
+}
 
 pub const AEAD_TAG_LEN: usize = 16;
 pub const DH_LEN: usize = 32;
@@ -28,7 +39,9 @@ pub struct StaticKeypair {
 
 impl StaticKeypair {
     pub fn generate() -> Self {
-        let sk = StaticSecret::random_from_rng(OsRng);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        random_bytes(&mut *seed);
+        let sk = StaticSecret::from(*seed);
         let pk = PublicKey::from(&sk);
         Self {
             secret: sk.to_bytes(),
@@ -49,11 +62,11 @@ impl StaticKeypair {
         self.public
     }
 
-    fn dh(&self, remote_public: &[u8; 32]) -> Result<[u8; 32], SecError> {
+    fn dh(&self, remote_public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, SecError> {
         let sk = StaticSecret::from(self.secret);
         let pk = PublicKey::from(*remote_public);
-        let shared = sk.diffie_hellman(&pk).to_bytes();
-        // Reject low-order / all-zero points
+        let shared = Zeroizing::new(sk.diffie_hellman(&pk).to_bytes());
+        // Reject low-order / all-zero points in constant time
         if shared.iter().fold(0u8, |acc, &b| acc | b) == 0 {
             return Err(SecError::InvalidDhKey);
         }
@@ -85,7 +98,7 @@ pub enum NoiseRole {
 }
 
 /// Noise CipherState using ChaCha20-Poly1305.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct CipherState {
     key: [u8; 32],
     has_key: bool,
@@ -226,7 +239,7 @@ impl CipherState {
 }
 
 /// Noise SymmetricState using BLAKE3 hash & HKDF.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct SymmetricState {
     cipher: CipherState,
     ck: [u8; 32],
@@ -255,20 +268,20 @@ impl SymmetricState {
         self.h = *hasher.finalize().as_bytes();
     }
 
-    fn hkdf2(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
-        let temp_key = *blake3::keyed_hash(chaining_key, ikm).as_bytes();
-        let out1 = *blake3::keyed_hash(&temp_key, &[0x01]).as_bytes();
-        let mut buf2 = [0u8; 33];
-        buf2[..32].copy_from_slice(&out1);
+    fn hkdf2(chaining_key: &[u8; 32], ikm: &[u8]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        let temp_key = Zeroizing::new(*blake3::keyed_hash(chaining_key, ikm).as_bytes());
+        let out1 = Zeroizing::new(*blake3::keyed_hash(&temp_key, &[0x01]).as_bytes());
+        let mut buf2 = Zeroizing::new([0u8; 33]);
+        buf2[..32].copy_from_slice(&*out1);
         buf2[32] = 0x02;
-        let out2 = *blake3::keyed_hash(&temp_key, &buf2).as_bytes();
+        let out2 = Zeroizing::new(*blake3::keyed_hash(&temp_key, &*buf2).as_bytes());
         (out1, out2)
     }
 
-    fn mix_key(&mut self, ikm: &[u8]) {
-        let (ck, temp_k) = Self::hkdf2(&self.ck, ikm);
-        self.ck = ck;
-        self.cipher.initialize_key(temp_k);
+    fn mix_key(&mut self, ikm: impl AsRef<[u8]>) {
+        let (ck, temp_k) = Self::hkdf2(&self.ck, ikm.as_ref());
+        self.ck = *ck;
+        self.cipher.initialize_key(*temp_k);
     }
 
     fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, SecError> {
@@ -287,8 +300,8 @@ impl SymmetricState {
         let (k1, k2) = Self::hkdf2(&self.ck, &[]);
         let mut c1 = CipherState::empty();
         let mut c2 = CipherState::empty();
-        c1.initialize_key(k1);
-        c2.initialize_key(k2);
+        c1.initialize_key(*k1);
+        c2.initialize_key(*k2);
         (c1, c2)
     }
 }
@@ -513,7 +526,19 @@ impl NoiseHandshake {
     }
 
     /// Processes an inbound handshake message and returns its decrypted payload.
+    /// On failure, `SymmetricState` is rolled back atomically so state is never corrupted.
     pub fn read_message(&mut self, msg: &[u8]) -> Result<Vec<u8>, SecError> {
+        let saved = self.symmetric.clone();
+        match self.read_message_inner(msg) {
+            Ok(pt) => Ok(pt),
+            Err(e) => {
+                self.symmetric = saved;
+                Err(e)
+            }
+        }
+    }
+
+    fn read_message_inner(&mut self, msg: &[u8]) -> Result<Vec<u8>, SecError> {
         match (self.pattern, self.role, self.step) {
             // Noise_IK Msg 1 (R reads): e(32), es, s(32+16), ss, payload
             (NoisePattern::IK, NoiseRole::Responder, 0) => {
@@ -679,7 +704,8 @@ impl NoiseHandshake {
             rekey_frame_limit: DEFAULT_REKEY_FRAMES,
             rekey_interval: Duration::from_secs(DEFAULT_REKEY_SECS),
             last_rekey_at: Instant::now(),
-            last_recv_seq: None,
+            last_sent: None,
+            last_recv: None,
             rekey_count: 0,
         })
     }
@@ -690,7 +716,8 @@ impl NoiseHandshake {
 /// Security properties:
 /// - Nonce is strictly bound to `(epoch: u32, seq: u64)` -> 96-bit ChaCha20-Poly1305 nonce.
 /// - Associated Data (AD) is the canonical 28-byte wire header prefix (`header.ad_bytes()`).
-/// - Strict monotonic `seq` replay detection on every inbound frame.
+/// - Strictly monotonic `(epoch, seq)` enforcement on BOTH outbound (nonce-reuse prevention)
+///   and inbound (replay & stale-epoch rejection) frames.
 /// - Deterministic automatic rekeying every `rekey_frame_limit` frames (default `2^20`).
 pub struct NoiseSession {
     tx: CipherState,
@@ -702,8 +729,15 @@ pub struct NoiseSession {
     rekey_frame_limit: u64,
     rekey_interval: Duration,
     last_rekey_at: Instant,
-    last_recv_seq: Option<u64>,
+    last_sent: Option<(u32, u64)>,
+    last_recv: Option<(u32, u64)>,
     rekey_count: u64,
+}
+
+impl Drop for NoiseSession {
+    fn drop(&mut self) {
+        self.handshake_hash.zeroize();
+    }
 }
 
 impl NoiseSession {
@@ -782,9 +816,18 @@ impl NoiseSession {
                 "header payload_len != plaintext.len() + 16",
             ));
         }
+        let cur = (header.epoch, header.seq);
+        if let Some(prev) = self.last_sent {
+            if cur <= prev {
+                return Err(SecError::InvalidFrameMeta(
+                    "non-monotonic tx (epoch, seq) nonce reuse prevented",
+                ));
+            }
+        }
         let nonce = Self::frame_nonce(header.epoch, header.seq);
         let ad = header.ad_bytes();
         let ct = self.tx.encrypt_explicit_nonce(&nonce, &ad, plaintext)?;
+        self.last_sent = Some(cur);
         self.tx_frames_since_rekey += 1;
         if self.tx_frames_since_rekey >= self.rekey_frame_limit {
             self.tx.rekey()?;
@@ -795,8 +838,8 @@ impl NoiseSession {
         Ok(ct)
     }
 
-    /// Decrypts and authenticates an inbound E2EE frame, enforcing strict monotonic `seq`
-    /// replay protection and verifying the 28-byte wire header as AEAD Associated Data.
+    /// Decrypts and authenticates an inbound E2EE frame, enforcing strict monotonic `(epoch, seq)`
+    /// replay & stale-epoch protection and verifying the 28-byte wire header as AEAD Associated Data.
     pub fn decrypt_frame(
         &mut self,
         header: &FrameHeader,
@@ -810,10 +853,11 @@ impl NoiseSession {
         if ciphertext.len() < AEAD_TAG_LEN || header.payload_len as usize != ciphertext.len() {
             return Err(SecError::InvalidFrameMeta("ciphertext length mismatch"));
         }
-        if let Some(prev) = self.last_recv_seq {
-            if header.seq <= prev {
+        let cur = (header.epoch, header.seq);
+        if let Some(prev) = self.last_recv {
+            if cur <= prev {
                 return Err(SecError::ReplayDetected {
-                    expected_gt: prev,
+                    expected_gt: prev.1,
                     got: header.seq,
                 });
             }
@@ -823,7 +867,7 @@ impl NoiseSession {
         let pt = self.rx.decrypt_explicit_nonce(&nonce, &ad, ciphertext)?;
 
         // Update replay watermark and rekey counter only AFTER authentication succeeds
-        self.last_recv_seq = Some(header.seq);
+        self.last_recv = Some(cur);
         self.rx_frames_since_rekey += 1;
         if self.rx_frames_since_rekey >= self.rekey_frame_limit {
             self.rx.rekey()?;
@@ -1025,5 +1069,47 @@ mod tests {
         }
         assert_eq!(c_sess.rekey_count(), 4);
         assert_eq!(s_sess.rekey_count(), 4);
+    }
+
+    #[test]
+    fn audit_regression_tx_nonce_reuse_epoch_rollover_and_handshake_rollback() {
+        let client_s = StaticKeypair::generate();
+        let server_s = StaticKeypair::generate();
+        let mut init =
+            NoiseHandshake::new_ik_initiator(client_s, server_s.public_bytes(), b"ZEP/1");
+        let mut resp = NoiseHandshake::new_ik_responder(server_s, b"ZEP/1");
+        let m1 = init.write_message(&[]).unwrap();
+
+        // 1. Corrupt msg1 fails without corrupting responder SymmetricState; valid m1 still succeeds.
+        let mut bad_m1 = m1.clone();
+        bad_m1[40] ^= 0xFF;
+        assert!(resp.read_message(&bad_m1).is_err());
+        assert!(resp.read_message(&m1).is_ok());
+
+        let m2 = resp.write_message(&[]).unwrap();
+        init.read_message(&m2).unwrap();
+        let mut c_sess = init.into_transport().unwrap();
+        let mut s_sess = resp.into_transport().unwrap();
+
+        // 2. Duplicate TX (epoch=1, seq=7) MUST be rejected to prevent ChaCha20 keystream reuse.
+        let (h1, ct1) = c_sess
+            .seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, 7, 1, b"ATTACK-AT-DAWN")
+            .unwrap();
+        assert!(matches!(
+            c_sess.seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, 7, 1, b"DEFEND-AT-DUSK"),
+            Err(SecError::InvalidFrameMeta(_))
+        ));
+        assert_eq!(s_sess.decrypt_frame(&h1, &ct1).unwrap(), b"ATTACK-AT-DAWN");
+
+        // 3. Epoch increment (epoch=2, seq=1) succeeds after (epoch=1, seq=7),
+        //    and stale epoch (epoch=1, seq=99) is rejected as replay.
+        let (h2, ct2) = c_sess
+            .seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, 1, 2, b"epoch-2")
+            .unwrap();
+        assert_eq!(s_sess.decrypt_frame(&h2, &ct2).unwrap(), b"epoch-2");
+        assert!(matches!(
+            c_sess.seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, 99, 1, b"stale"),
+            Err(SecError::InvalidFrameMeta(_))
+        ));
     }
 }

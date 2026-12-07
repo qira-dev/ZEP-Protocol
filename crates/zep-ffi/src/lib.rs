@@ -1,30 +1,78 @@
 //! C-ABI (`libzep`) FFI bindings enabling Python (`ctypes`), TypeScript/Node, Go (`cgo`),
-//! Swift, and C/C++ callers to invoke the native Rust ZEP v4.0 wire engine, hardware CRC32C,
+//! Swift, and C/C++ callers to invoke the native Rust ZEP v4 wire engine, hardware CRC32C,
 //! BLAKE3 schema pinning, and sandboxed `PcNativeWorker` directly via `ZEP-Canon` binary frames.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::Mutex;
 use zep_bridge::PcNativeWorker;
 use zep_core::DagRunner;
+use zep_net::{NetError, ZepClient};
+use zep_sec::AuthorityKeypair;
 use zep_wire::{
-    schema_hash, ErrorCode, ExecDagRequest, ExecRequest, FrameHeader, Lane, Opcode,
-    TypedResultPayload, HEADER_SIZE,
+    schema_hash, ContentPart, ErrorCode, ExecDagRequest, ExecRequest, FrameHeader, Lane, MediaType,
+    Opcode, TypedResultPayload, HEADER_SIZE,
 };
 
 /// Opaque handle representing a native ZEP capability worker instance.
 pub struct ZepWorkerHandle {
     worker: PcNativeWorker,
-    dag: std::sync::Mutex<DagRunner>,
+    dag: Mutex<DagRunner>,
 }
 
-fn write_owned_buf(mut data: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
+/// Opaque handle representing an authenticated remote ZEP client (`zep+quic://`, `zep+wss://`, `zep+shm://`).
+pub struct ZepClientHandle {
+    rt: tokio::runtime::Runtime,
+    client: Mutex<Option<ZepClient>>,
+}
+
+fn net_err_to_code(e: &NetError) -> i32 {
+    match e {
+        NetError::Wire(code) => *code as i32,
+        NetError::Closed => ErrorCode::InvalidState as i32,
+        NetError::Io(_) | NetError::Transport(_) => ErrorCode::ExecFailed as i32,
+    }
+}
+
+fn body_to_typed_result(status: u32, body: Vec<u8>) -> TypedResultPayload {
+    let media_type = if body.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        MediaType::ImagePng
+    } else if body.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        MediaType::ImageJpeg
+    } else if body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        MediaType::ImageWebp
+    } else if body.starts_with(b"%PDF-") {
+        MediaType::Pdf
+    } else if body.len() >= 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WAVE" {
+        MediaType::AudioWav
+    } else if std::str::from_utf8(&body).is_ok() {
+        MediaType::Utf8Text
+    } else {
+        MediaType::OctetStream
+    };
+    TypedResultPayload {
+        status,
+        parts: vec![ContentPart::binary(media_type, body)],
+    }
+}
+
+/// Transfers ownership of `data` across the C-ABI using `Box<[u8]>` so `len == capacity` is
+/// guaranteed by the Rust allocator contract (unlike `Vec::shrink_to_fit()` + `from_raw_parts`).
+fn write_owned_buf(data: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
     if out_ptr.is_null() || out_len.is_null() {
         return ErrorCode::DecodeError as i32;
     }
-    data.shrink_to_fit();
-    let len = data.len();
-    let ptr = data.as_mut_ptr();
-    std::mem::forget(data);
+    if data.is_empty() {
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
+        }
+        return 0;
+    }
+    let boxed: Box<[u8]> = data.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut u8;
     unsafe {
         *out_ptr = ptr;
         *out_len = len;
@@ -37,6 +85,28 @@ pub extern "C" fn zep_abi_version() -> u32 {
     4
 }
 
+/// Generates a CSPRNG Ed25519 keypair into `out_secret32[0..32]` and `out_public32[0..32]`.
+///
+/// # Safety
+/// `out_secret32` and `out_public32` must each be valid for 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn zep_generate_keypair(out_secret32: *mut u8, out_public32: *mut u8) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_secret32.is_null() || out_public32.is_null() {
+            return ErrorCode::DecodeError as i32;
+        }
+        let kp = AuthorityKeypair::generate();
+        let sec = kp.to_secret_bytes();
+        let pubk = kp.public_bytes();
+        unsafe {
+            ptr::copy_nonoverlapping(sec.as_ptr(), out_secret32, 32);
+            ptr::copy_nonoverlapping(pubk.as_ptr(), out_public32, 32);
+        }
+        0
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
+}
+
 /// Computes the 32-byte `BLAKE3` schema digest of `[data..data+len]` into `out32`.
 ///
 /// # Safety
@@ -44,19 +114,22 @@ pub extern "C" fn zep_abi_version() -> u32 {
 /// (or null when `len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn zep_blake3_hash(data: *const u8, len: usize, out32: *mut u8) -> i32 {
-    if out32.is_null() || (len > 0 && data.is_null()) {
-        return ErrorCode::DecodeError as i32;
-    }
-    let slice = if len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(data, len) }
-    };
-    let h = schema_hash(slice);
-    unsafe {
-        ptr::copy_nonoverlapping(h.as_ptr(), out32, 32);
-    }
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if out32.is_null() || (len > 0 && data.is_null()) {
+            return ErrorCode::DecodeError as i32;
+        }
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(data, len) }
+        };
+        let h = schema_hash(slice);
+        unsafe {
+            ptr::copy_nonoverlapping(h.as_ptr(), out32, 32);
+        }
+        0
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
 }
 
 /// Encodes a 32-byte ZEP wire header (with hardware CRC32C) into `out32`.
@@ -74,20 +147,23 @@ pub unsafe extern "C" fn zep_frame_encode_header(
     epoch: u32,
     out32: *mut u8,
 ) -> i32 {
-    if out32.is_null() {
-        return ErrorCode::DecodeError as i32;
-    }
-    let Some(op) = Opcode::from_u8(opcode) else {
-        return ErrorCode::InvalidOpcode as i32;
-    };
-    let Some(ln) = Lane::from_u8(lane) else {
-        return ErrorCode::InvalidLane as i32;
-    };
-    let hdr = FrameHeader::new(op, flags, ln, stream_id, payload_len, seq, epoch).encode();
-    unsafe {
-        ptr::copy_nonoverlapping(hdr.as_ptr(), out32, HEADER_SIZE);
-    }
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if out32.is_null() {
+            return ErrorCode::DecodeError as i32;
+        }
+        let Some(op) = Opcode::from_u8(opcode) else {
+            return ErrorCode::InvalidOpcode as i32;
+        };
+        let Some(ln) = Lane::from_u8(lane) else {
+            return ErrorCode::InvalidLane as i32;
+        };
+        let hdr = FrameHeader::new(op, flags, ln, stream_id, payload_len, seq, epoch).encode();
+        unsafe {
+            ptr::copy_nonoverlapping(hdr.as_ptr(), out32, HEADER_SIZE);
+        }
+        0
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
 }
 
 /// Decodes and validates a 32-byte ZEP wire header (magic + hardware CRC32C + bounds).
@@ -107,42 +183,45 @@ pub unsafe extern "C" fn zep_frame_decode_header(
     out_seq: *mut u64,
     out_epoch: *mut u32,
 ) -> i32 {
-    if in32.is_null() {
-        return ErrorCode::DecodeError as i32;
-    }
-    let mut raw = [0u8; HEADER_SIZE];
-    unsafe {
-        ptr::copy_nonoverlapping(in32, raw.as_mut_ptr(), HEADER_SIZE);
-    }
-    match FrameHeader::decode(&raw) {
-        Ok(h) => {
-            unsafe {
-                if !out_opcode.is_null() {
-                    *out_opcode = h.opcode as u8;
-                }
-                if !out_flags.is_null() {
-                    *out_flags = h.flags;
-                }
-                if !out_lane.is_null() {
-                    *out_lane = h.lane as u8;
-                }
-                if !out_stream_id.is_null() {
-                    *out_stream_id = h.stream_id;
-                }
-                if !out_payload_len.is_null() {
-                    *out_payload_len = h.payload_len;
-                }
-                if !out_seq.is_null() {
-                    *out_seq = h.seq;
-                }
-                if !out_epoch.is_null() {
-                    *out_epoch = h.epoch;
-                }
-            }
-            0
+    catch_unwind(AssertUnwindSafe(|| {
+        if in32.is_null() {
+            return ErrorCode::DecodeError as i32;
         }
-        Err(code) => code as i32,
-    }
+        let mut raw = [0u8; HEADER_SIZE];
+        unsafe {
+            ptr::copy_nonoverlapping(in32, raw.as_mut_ptr(), HEADER_SIZE);
+        }
+        match FrameHeader::decode(&raw) {
+            Ok(h) => {
+                unsafe {
+                    if !out_opcode.is_null() {
+                        *out_opcode = h.opcode as u8;
+                    }
+                    if !out_flags.is_null() {
+                        *out_flags = h.flags;
+                    }
+                    if !out_lane.is_null() {
+                        *out_lane = h.lane as u8;
+                    }
+                    if !out_stream_id.is_null() {
+                        *out_stream_id = h.stream_id;
+                    }
+                    if !out_payload_len.is_null() {
+                        *out_payload_len = h.payload_len;
+                    }
+                    if !out_seq.is_null() {
+                        *out_seq = h.seq;
+                    }
+                    if !out_epoch.is_null() {
+                        *out_epoch = h.epoch;
+                    }
+                }
+                0
+            }
+            Err(code) => code as i32,
+        }
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
 }
 
 /// Creates a sandboxed native ZEP PC-Control worker rooted at UTF-8 path `root_ptr[..root_len]`.
@@ -154,18 +233,21 @@ pub unsafe extern "C" fn zep_worker_new(
     root_ptr: *const u8,
     root_len: usize,
 ) -> *mut ZepWorkerHandle {
-    if root_ptr.is_null() || root_len == 0 {
-        return ptr::null_mut();
-    }
-    let bytes = unsafe { slice::from_raw_parts(root_ptr, root_len) };
-    let Ok(root_str) = std::str::from_utf8(bytes) else {
-        return ptr::null_mut();
-    };
-    let handle = Box::new(ZepWorkerHandle {
-        worker: PcNativeWorker::new(root_str),
-        dag: std::sync::Mutex::new(DagRunner::default()),
-    });
-    Box::into_raw(handle)
+    catch_unwind(AssertUnwindSafe(|| {
+        if root_ptr.is_null() || root_len == 0 {
+            return ptr::null_mut();
+        }
+        let bytes = unsafe { slice::from_raw_parts(root_ptr, root_len) };
+        let Ok(root_str) = std::str::from_utf8(bytes) else {
+            return ptr::null_mut();
+        };
+        let handle = Box::new(ZepWorkerHandle {
+            worker: PcNativeWorker::new(root_str),
+            dag: std::sync::Mutex::new(DagRunner::default()),
+        });
+        Box::into_raw(handle)
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 /// Frees a worker handle previously created with [`zep_worker_new`].
@@ -174,11 +256,13 @@ pub unsafe extern "C" fn zep_worker_new(
 /// `handle` must be null or a pointer returned by [`zep_worker_new`] that has not been freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn zep_worker_free(handle: *mut ZepWorkerHandle) {
-    if !handle.is_null() {
-        unsafe {
-            drop(Box::from_raw(handle));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(handle));
+            }
         }
-    }
+    }));
 }
 
 /// Returns the `ZEP-Canon` encoded `CapIndexPayload` for `handle`. Free with [`zep_buffer_free`].
@@ -191,12 +275,15 @@ pub unsafe extern "C" fn zep_worker_cap_index_canon(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    if handle.is_null() {
-        return ErrorCode::DecodeError as i32;
-    }
-    let h = unsafe { &*handle };
-    let bytes = h.worker.registry().index_payload().encode_canon();
-    write_owned_buf(bytes, out_ptr, out_len)
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return ErrorCode::DecodeError as i32;
+        }
+        let h = unsafe { &*handle };
+        let bytes = h.worker.registry().index_payload().encode_canon();
+        write_owned_buf(bytes, out_ptr, out_len)
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
 }
 
 /// Executes a `ZEP-Canon` encoded [`ExecRequest`] with mandatory `BLAKE3` schema-pin check and
@@ -212,40 +299,53 @@ pub unsafe extern "C" fn zep_worker_exec_canon(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    if handle.is_null() || (req_len > 0 && req_ptr.is_null()) {
-        return ErrorCode::DecodeError as i32;
-    }
-    let h = unsafe { &*handle };
-    let req_bytes = if req_len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(req_ptr, req_len) }
-    };
-    let req = match ExecRequest::decode_canon(req_bytes) {
-        Ok(r) => r,
-        Err(code) => return code as i32,
-    };
-    if let Err(code) = h
-        .worker
-        .registry()
-        .verify_pin(req.cap_id, &req.schema_blake3)
-    {
-        return code as i32;
-    }
-    match h.worker.execute_typed(req.cap_id, &req.arg) {
-        Ok(typed) => write_owned_buf(typed.encode_canon(), out_ptr, out_len),
-        Err(msg) => {
-            let err = TypedResultPayload {
-                status: 1,
-                parts: vec![zep_wire::ContentPart::text(msg)],
-            };
-            let _ = write_owned_buf(err.encode_canon(), out_ptr, out_len);
-            ErrorCode::ExecFailed as i32
+    catch_unwind(AssertUnwindSafe(|| {
+        // Validate ALL pointers BEFORE any worker side effects execute!
+        if handle.is_null()
+            || out_ptr.is_null()
+            || out_len.is_null()
+            || (req_len > 0 && req_ptr.is_null())
+        {
+            return ErrorCode::DecodeError as i32;
         }
-    }
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
+        }
+        let h = unsafe { &*handle };
+        let req_bytes = if req_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(req_ptr, req_len) }
+        };
+        let req = match ExecRequest::decode_canon(req_bytes) {
+            Ok(r) => r,
+            Err(code) => return code as i32,
+        };
+        if let Err(code) = h
+            .worker
+            .registry()
+            .verify_pin(req.cap_id, &req.schema_blake3)
+        {
+            return code as i32;
+        }
+        match h.worker.execute_typed(req.cap_id, &req.arg) {
+            Ok(typed) => write_owned_buf(typed.encode_canon(), out_ptr, out_len),
+            Err(msg) => {
+                let err = TypedResultPayload {
+                    status: 1,
+                    parts: vec![ContentPart::text(msg)],
+                };
+                let _ = write_owned_buf(err.encode_canon(), out_ptr, out_len);
+                ErrorCode::ExecFailed as i32
+            }
+        }
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
 }
 
 /// Executes a `ZEP-Canon` encoded [`ExecDagRequest`] with mandatory per-step `BLAKE3` schema pins.
+/// Preserves raw binary outputs (`MediaType::OctetStream`) without UTF-8 lossy corruption.
 ///
 /// # Safety
 /// `handle` must be valid; `req_ptr` must be valid for `req_len` bytes; `out_ptr`/`out_len` must be valid.
@@ -257,54 +357,357 @@ pub unsafe extern "C" fn zep_worker_exec_dag_canon(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    if handle.is_null() || (req_len > 0 && req_ptr.is_null()) {
-        return ErrorCode::DecodeError as i32;
-    }
-    let h = unsafe { &*handle };
-    let req_bytes = if req_len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(req_ptr, req_len) }
-    };
-    let dag = match ExecDagRequest::decode_canon(req_bytes) {
-        Ok(d) => d,
-        Err(code) => return code as i32,
-    };
-    let mut runner = h.dag.lock().unwrap();
-    match runner.execute(&dag, h.worker.registry(), |cid, arg| {
-        h.worker.execute(cid, arg)
-    }) {
-        Ok(res) => {
-            let typed = TypedResultPayload {
-                status: res.status,
-                parts: vec![zep_wire::ContentPart::text(
-                    String::from_utf8_lossy(&res.body).into_owned(),
-                )],
-            };
-            write_owned_buf(typed.encode_canon(), out_ptr, out_len)
+    catch_unwind(AssertUnwindSafe(|| {
+        // Validate ALL pointers BEFORE any DAG side effects execute!
+        if handle.is_null()
+            || out_ptr.is_null()
+            || out_len.is_null()
+            || (req_len > 0 && req_ptr.is_null())
+        {
+            return ErrorCode::DecodeError as i32;
         }
-        Err((code, msg)) => {
-            let err = TypedResultPayload {
-                status: code as u32,
-                parts: vec![zep_wire::ContentPart::text(msg)],
-            };
-            let _ = write_owned_buf(err.encode_canon(), out_ptr, out_len);
-            code as i32
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
         }
-    }
+        let h = unsafe { &*handle };
+        let req_bytes = if req_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(req_ptr, req_len) }
+        };
+        let dag = match ExecDagRequest::decode_canon(req_bytes) {
+            Ok(d) => d,
+            Err(code) => return code as i32,
+        };
+        let mut runner = h.dag.lock().unwrap_or_else(|e| e.into_inner());
+        match runner.execute(&dag, h.worker.registry(), |cid, arg| {
+            h.worker.execute(cid, arg)
+        }) {
+            Ok(res) => {
+                let media_type = if std::str::from_utf8(&res.body).is_ok() {
+                    MediaType::Utf8Text
+                } else {
+                    MediaType::OctetStream
+                };
+                let typed = TypedResultPayload {
+                    status: res.status,
+                    parts: vec![ContentPart::binary(media_type, res.body)],
+                };
+                write_owned_buf(typed.encode_canon(), out_ptr, out_len)
+            }
+            Err((code, msg)) => {
+                let err = TypedResultPayload {
+                    status: code as u32,
+                    parts: vec![ContentPart::text(msg)],
+                };
+                let _ = write_owned_buf(err.encode_canon(), out_ptr, out_len);
+                code as i32
+            }
+        }
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
 }
 
-/// Frees a byte buffer allocated by any `zep_worker_*` C-ABI call.
+/// Connects an authenticated remote ZEP client (`Noise_IK` E2EE + `ZPOP` PoP) to `uri_ptr[..uri_len]`.
+/// When `cert_der_ptr` is null or `cert_der_len == 0`, TLS 1.3 validates against Mozilla WebPKI roots.
+///
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn zep_client_connect(
+    uri_ptr: *const u8,
+    uri_len: usize,
+    noise_pub32: *const u8,
+    holder_secret32: *const u8,
+    token_ptr: *const u8,
+    token_len: usize,
+    cert_der_ptr: *const u8,
+    cert_der_len: usize,
+) -> *mut ZepClientHandle {
+    catch_unwind(AssertUnwindSafe(|| {
+        if uri_ptr.is_null()
+            || uri_len == 0
+            || noise_pub32.is_null()
+            || holder_secret32.is_null()
+            || token_ptr.is_null()
+            || token_len == 0
+            || (cert_der_len > 0 && cert_der_ptr.is_null())
+        {
+            return ptr::null_mut();
+        }
+        let uri_bytes = unsafe { slice::from_raw_parts(uri_ptr, uri_len) };
+        let Ok(uri_str) = std::str::from_utf8(uri_bytes) else {
+            return ptr::null_mut();
+        };
+        let mut noise_pub = [0u8; 32];
+        let mut holder_sec = [0u8; 32];
+        unsafe {
+            ptr::copy_nonoverlapping(noise_pub32, noise_pub.as_mut_ptr(), 32);
+            ptr::copy_nonoverlapping(holder_secret32, holder_sec.as_mut_ptr(), 32);
+        }
+        let token_bytes = unsafe { slice::from_raw_parts(token_ptr, token_len) };
+        let cert_opt = if cert_der_len == 0 {
+            None
+        } else {
+            Some(unsafe { slice::from_raw_parts(cert_der_ptr, cert_der_len) })
+        };
+
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        else {
+            return ptr::null_mut();
+        };
+        let holder = AuthorityKeypair::from_secret_bytes(holder_sec);
+        let client_res = rt.block_on(ZepClient::connect_uri(
+            uri_str,
+            noise_pub,
+            &holder,
+            token_bytes,
+            cert_opt,
+        ));
+        match client_res {
+            Ok(client) => Box::into_raw(Box::new(ZepClientHandle {
+                rt,
+                client: Mutex::new(Some(client)),
+            })),
+            Err(_) => ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Gracefully closes and frees a remote client created by [`zep_client_connect`].
+///
+/// # Safety
+/// `handle` must be null or a valid unfreed pointer returned by [`zep_client_connect`].
+#[no_mangle]
+pub unsafe extern "C" fn zep_client_free(handle: *mut ZepClientHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            let boxed = unsafe { Box::from_raw(handle) };
+            let maybe_cli = boxed
+                .client
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(cli) = maybe_cli {
+                let _ = boxed.rt.block_on(cli.close());
+            }
+            drop(boxed);
+        }
+    }));
+}
+
+/// Sends an encrypted `HEARTBEAT` frame on `handle` and returns the echoed bytes.
+///
+/// # Safety
+/// `handle`, `out_ptr`, and `out_len` must be valid; `data_ptr` valid for `data_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn zep_client_heartbeat(
+    handle: *const ZepClientHandle,
+    data_ptr: *const u8,
+    data_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || out_ptr.is_null()
+            || out_len.is_null()
+            || (data_len > 0 && data_ptr.is_null())
+        {
+            return ErrorCode::DecodeError as i32;
+        }
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
+        }
+        let h = unsafe { &*handle };
+        let data = if data_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(data_ptr, data_len) }
+        };
+        let mut guard = h.client.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cli) = guard.as_mut() else {
+            return ErrorCode::InvalidState as i32;
+        };
+        match h.rt.block_on(cli.heartbeat(data)) {
+            Ok(echo) => write_owned_buf(echo, out_ptr, out_len),
+            Err(e) => net_err_to_code(&e),
+        }
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
+}
+
+/// Fetches the remote daemon's token-scoped `ZEP-Canon` `CapIndexPayload`.
+///
+/// # Safety
+/// `handle`, `out_ptr`, and `out_len` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn zep_client_cap_index_canon(
+    handle: *const ZepClientHandle,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return ErrorCode::DecodeError as i32;
+        }
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
+        }
+        let h = unsafe { &*handle };
+        let mut guard = h.client.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cli) = guard.as_mut() else {
+            return ErrorCode::InvalidState as i32;
+        };
+        match h.rt.block_on(cli.cap_index()) {
+            Ok(idx) => write_owned_buf(idx.encode_canon(), out_ptr, out_len),
+            Err(e) => net_err_to_code(&e),
+        }
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
+}
+
+/// Executes a `ZEP-Canon` [`ExecRequest`] on the remote daemon over `Noise_IK` E2EE and returns
+/// a `ZEP-Canon` [`TypedResultPayload`].
+///
+/// # Safety
+/// All pointers must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn zep_client_exec_canon(
+    handle: *const ZepClientHandle,
+    req_ptr: *const u8,
+    req_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || out_ptr.is_null()
+            || out_len.is_null()
+            || (req_len > 0 && req_ptr.is_null())
+        {
+            return ErrorCode::DecodeError as i32;
+        }
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
+        }
+        let h = unsafe { &*handle };
+        let req_bytes = if req_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(req_ptr, req_len) }
+        };
+        let req = match ExecRequest::decode_canon(req_bytes) {
+            Ok(r) => r,
+            Err(code) => return code as i32,
+        };
+        let mut guard = h.client.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cli) = guard.as_mut() else {
+            return ErrorCode::InvalidState as i32;
+        };
+        match h
+            .rt
+            .block_on(cli.exec(req.cap_id, req.schema_blake3, req.arg, req.idempotency_key))
+        {
+            Ok(res) => {
+                let typed = body_to_typed_result(res.status, res.body);
+                write_owned_buf(typed.encode_canon(), out_ptr, out_len)
+            }
+            Err(e) => {
+                let code = net_err_to_code(&e);
+                let err = TypedResultPayload {
+                    status: code as u32,
+                    parts: vec![ContentPart::text(e.to_string())],
+                };
+                let _ = write_owned_buf(err.encode_canon(), out_ptr, out_len);
+                code
+            }
+        }
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
+}
+
+/// Executes a `ZEP-Canon` [`ExecDagRequest`] on the remote daemon over `Noise_IK` E2EE and returns
+/// a `ZEP-Canon` [`TypedResultPayload`].
+///
+/// # Safety
+/// All pointers must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn zep_client_exec_dag_canon(
+    handle: *const ZepClientHandle,
+    req_ptr: *const u8,
+    req_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || out_ptr.is_null()
+            || out_len.is_null()
+            || (req_len > 0 && req_ptr.is_null())
+        {
+            return ErrorCode::DecodeError as i32;
+        }
+        unsafe {
+            *out_ptr = ptr::null_mut();
+            *out_len = 0;
+        }
+        let h = unsafe { &*handle };
+        let req_bytes = if req_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(req_ptr, req_len) }
+        };
+        let dag = match ExecDagRequest::decode_canon(req_bytes) {
+            Ok(d) => d,
+            Err(code) => return code as i32,
+        };
+        let mut guard = h.client.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cli) = guard.as_mut() else {
+            return ErrorCode::InvalidState as i32;
+        };
+        match h.rt.block_on(cli.exec_dag(dag.steps, dag.idempotency_key)) {
+            Ok(res) => {
+                let typed = body_to_typed_result(res.status, res.body);
+                write_owned_buf(typed.encode_canon(), out_ptr, out_len)
+            }
+            Err(e) => {
+                let code = net_err_to_code(&e);
+                let err = TypedResultPayload {
+                    status: code as u32,
+                    parts: vec![ContentPart::text(e.to_string())],
+                };
+                let _ = write_owned_buf(err.encode_canon(), out_ptr, out_len);
+                code
+            }
+        }
+    }))
+    .unwrap_or(ErrorCode::ExecFailed as i32)
+}
+
+/// Frees a byte buffer allocated by any `zep_worker_*` or `zep_client_*` C-ABI call.
 ///
 /// # Safety
 /// `(ptr, len)` must have been returned by `zep_worker_*` and not freed previously.
 #[no_mangle]
 pub unsafe extern "C" fn zep_buffer_free(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() && len > 0 {
-        unsafe {
-            drop(Vec::from_raw_parts(ptr, len, len));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() && len > 0 {
+            unsafe {
+                let raw_slice = ptr::slice_from_raw_parts_mut(ptr, len);
+                drop(Box::from_raw(raw_slice));
+            }
         }
-    }
+    }));
 }
 
 #[cfg(test)]
@@ -394,6 +797,12 @@ mod tests {
                 arg: vec![],
             }
             .encode_canon();
+
+            // Null out_ptr must fail BEFORE execution with DecodeError
+            assert_eq!(
+                zep_worker_exec_canon(w, req.as_ptr(), req.len(), ptr::null_mut(), &mut idx_len),
+                ErrorCode::DecodeError as i32
+            );
 
             let mut out_ptr: *mut u8 = ptr::null_mut();
             let mut out_len: usize = 0;

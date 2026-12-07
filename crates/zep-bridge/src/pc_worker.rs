@@ -8,14 +8,23 @@ use crate::pc_args::{
 use crate::pc_guard::{check_command, is_persistence_path, looks_secret, truncate_utf8};
 use crate::pc_jobs::{kill_process_group, spawn_shell_child, JobManager};
 use regex::Regex;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use zep_core::CapRegistry;
+use zep_sec::random_u64;
 use zep_wire::{ContentPart, MediaType, TypedResultPayload};
+
+/// Extracted path and timeout constraints for `zep-cap` token authorization before execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecConstraintInfo {
+    pub target_path: Option<String>,
+    pub requested_timeout_ms: Option<u32>,
+}
 
 // Legacy-compatible cap IDs (1..=5) — preserved for all existing callers & tests
 pub const CAP_PING: u32 = 1;
@@ -183,8 +192,56 @@ impl PcNativeWorker {
     }
 
     fn check_raw_syntax(raw: &str) -> Result<(), String> {
-        if raw.contains('\0') || raw.contains("..") {
-            return Err("path traversal or NUL byte blocked".to_owned());
+        if raw.contains('\0') {
+            return Err("NUL byte blocked in path".to_owned());
+        }
+        // Reject parent traversal (`..`) as a path component across both POSIX `/` and Windows `\`,
+        // while allowing legitimate filenames containing double dots like `report..final.txt`.
+        let rest = if raw.len() >= 2
+            && raw.as_bytes()[0].is_ascii_alphabetic()
+            && raw.as_bytes()[1] == b':'
+        {
+            &raw[2..]
+        } else {
+            raw
+        };
+        if rest.contains(':') {
+            return Err("NTFS alternate data stream / colon blocked in path".to_owned());
+        }
+        for seg in rest.split(['/', '\\']) {
+            if seg == ".." {
+                return Err("path traversal component '..' blocked".to_owned());
+            }
+            if !seg.is_empty() {
+                let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+                if matches!(
+                    stem.as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                ) {
+                    return Err(format!("reserved device name '{seg}' blocked in path"));
+                }
+            }
         }
         Ok(())
     }
@@ -234,11 +291,18 @@ impl PcNativeWorker {
             base.join(raw)
         };
 
+        // Refuse writing through a symlink at the target path (closes symlink-overwrite TOCTOU).
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Err("SYMLINK_WRITE_BLOCKED: refusing to write through symlink".to_owned());
+            }
+        }
+
         // Walk up until we hit an existing ancestor, canonicalize it, and verify it stays inside root.
         let mut missing_parts: Vec<std::ffi::OsString> = Vec::new();
         let mut cursor = candidate.as_path();
         let existing_ancestor = loop {
-            if cursor.exists() {
+            if fs::symlink_metadata(cursor).is_ok() {
                 break cursor.to_path_buf();
             }
             let Some(name) = cursor.file_name() else {
@@ -268,17 +332,6 @@ impl PcNativeWorker {
             ));
         }
 
-        // If target itself already exists as a symlink, ensure symlink target is inside root.
-        if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            if meta.file_type().is_symlink() {
-                let target = fs::canonicalize(&candidate)
-                    .map_err(|_| "broken or escaping symlink blocked".to_owned())?;
-                if !target.starts_with(&self.allowed_root) {
-                    return Err("symlink escape blocked".to_owned());
-                }
-            }
-        }
-
         let mut full = canon_ancestor;
         for part in missing_parts.into_iter().rev() {
             full.push(part);
@@ -295,11 +348,161 @@ impl PcNativeWorker {
         Ok(full)
     }
 
+    fn resolve_policy_path(&self, raw: &str, cwd: &str) -> String {
+        let base = if cwd.trim().is_empty() {
+            self.allowed_root.clone()
+        } else if Path::new(cwd).is_absolute() {
+            PathBuf::from(cwd)
+        } else {
+            self.allowed_root.join(cwd)
+        };
+        let combined = if raw.trim().is_empty() {
+            base
+        } else if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            base.join(raw)
+        };
+        fs::canonicalize(&combined)
+            .unwrap_or(combined)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Extracts the effective target path and requested timeout from a capability invocation so
+    /// `zep-daemon` can enforce `zep-cap` `path_prefixes` and `max_timeout_ms` BEFORE execution.
+    pub fn inspect_exec_constraints(
+        &self,
+        cap_id: u32,
+        arg: &[u8],
+    ) -> Result<ExecConstraintInfo, String> {
+        match cap_id {
+            CAP_PING | CAP_PC_JOB_STATUS | CAP_PC_JOB_LOGS | CAP_PC_JOB_INPUT | CAP_PC_JOB_KILL => {
+                Ok(ExecConstraintInfo::default())
+            }
+            CAP_PC_LIST => {
+                let (p, cwd) = if strip_rich_tag(arg).is_some() {
+                    let a = PcListArgs::decode(arg)?;
+                    (a.path, a.cwd)
+                } else {
+                    let raw =
+                        std::str::from_utf8(arg).map_err(|_| "invalid utf8 path".to_owned())?;
+                    (raw.to_owned(), String::new())
+                };
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path(&p, &cwd)),
+                    requested_timeout_ms: None,
+                })
+            }
+            CAP_PC_READ => {
+                let (p, cwd) = if strip_rich_tag(arg).is_some() {
+                    let a = PcReadArgs::decode(arg)?;
+                    (a.path, a.cwd)
+                } else {
+                    let raw =
+                        std::str::from_utf8(arg).map_err(|_| "invalid utf8 path".to_owned())?;
+                    (raw.to_owned(), String::new())
+                };
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path(&p, &cwd)),
+                    requested_timeout_ms: None,
+                })
+            }
+            CAP_PC_GREP => {
+                let p = if strip_rich_tag(arg).is_some() {
+                    PcGrepArgs::decode(arg)?.path
+                } else {
+                    let raw =
+                        std::str::from_utf8(arg).map_err(|_| "invalid utf8 grep".to_owned())?;
+                    raw.split_once('\0')
+                        .or_else(|| raw.split_once('|'))
+                        .map(|(d, _)| d.to_owned())
+                        .unwrap_or_default()
+                };
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path(&p, "")),
+                    requested_timeout_ms: None,
+                })
+            }
+            CAP_PC_SYS => {
+                let cwd = if strip_rich_tag(arg).is_some() {
+                    PcSysArgs::decode(arg)?.cwd
+                } else {
+                    String::new()
+                };
+                Ok(ExecConstraintInfo {
+                    target_path: if cwd.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.resolve_policy_path("", &cwd))
+                    },
+                    requested_timeout_ms: None,
+                })
+            }
+            CAP_PC_WRITE => {
+                let a = PcWriteArgs::decode(arg)?;
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path(&a.path, &a.cwd)),
+                    requested_timeout_ms: None,
+                })
+            }
+            CAP_PC_EDIT => {
+                let a = PcEditArgs::decode(arg)?;
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path(&a.path, &a.cwd)),
+                    requested_timeout_ms: None,
+                })
+            }
+            CAP_PC_SHELL => {
+                let a = PcShellArgs::decode(arg)?;
+                let ms = a.timeout_ms.unwrap_or(DEFAULT_SHELL_TIMEOUT_MS);
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path("", &a.cwd)),
+                    requested_timeout_ms: Some(ms.min(u32::MAX as u64) as u32),
+                })
+            }
+            CAP_PC_JOB_START => {
+                let a = PcJobStartArgs::decode(arg)?;
+                let ms = a
+                    .timeout_sec
+                    .unwrap_or(crate::pc_jobs::DEFAULT_JOB_TIMEOUT_SEC)
+                    .saturating_mul(1000);
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path("", &a.cwd)),
+                    requested_timeout_ms: Some(ms.min(u32::MAX as u64) as u32),
+                })
+            }
+            CAP_PC_PROJECTS => {
+                let a = PcProjectsArgs::decode(arg)?;
+                Ok(ExecConstraintInfo {
+                    target_path: Some(self.resolve_policy_path("", &a.cwd)),
+                    requested_timeout_ms: None,
+                })
+            }
+            _ => Err(format!("unknown cap_id {cap_id}")),
+        }
+    }
+
+    /// Terminates all running background jobs owned by `owner`.
+    pub fn kill_owner_jobs(&self, owner: &str) -> usize {
+        self.jobs.kill_all_for_owner(owner)
+    }
+
     /// Executes a capability and returns a typed multimodal [`TypedResultPayload`] declaring the
     /// exact [`MediaType`] (`Utf8Text`, `ImagePng`, `ImageJpeg`, `ImageWebp`, `Pdf`, etc.) so
     /// native LLM hosts (`zep-llm`) and `zepd` pass images/PDFs directly without guessing or Base64.
     pub fn execute_typed(&self, cap_id: u32, arg: &[u8]) -> Result<TypedResultPayload, String> {
-        let raw = self.execute(cap_id, arg)?;
+        self.execute_typed_for_owner("local", cap_id, arg)
+    }
+
+    /// Owner-scoped variant of [`Self::execute_typed`] isolating `pc_job_*` handles per session.
+    pub fn execute_typed_for_owner(
+        &self,
+        owner: &str,
+        cap_id: u32,
+        arg: &[u8],
+    ) -> Result<TypedResultPayload, String> {
+        let raw = self.execute_for_owner(owner, cap_id, arg)?;
         let media_type = if cap_id == CAP_PC_READ {
             detect_media_type_from_bytes(&raw)
         } else {
@@ -312,6 +515,16 @@ impl PcNativeWorker {
     }
 
     pub fn execute(&self, cap_id: u32, arg: &[u8]) -> Result<Vec<u8>, String> {
+        self.execute_for_owner("local", cap_id, arg)
+    }
+
+    /// Owner-scoped variant of [`Self::execute`] isolating background jobs per authenticated session.
+    pub fn execute_for_owner(
+        &self,
+        owner: &str,
+        cap_id: u32,
+        arg: &[u8],
+    ) -> Result<Vec<u8>, String> {
         match cap_id {
             CAP_PING => Ok(b"pong".to_vec()),
             CAP_PC_LIST => self.exec_list(arg),
@@ -325,28 +538,32 @@ impl PcNativeWorker {
                 let a = PcJobStartArgs::decode(arg)?;
                 let cwd = self.resolve_cwd(&a.cwd)?;
                 self.jobs
-                    .start(&a.command, &cwd, a.timeout_sec)
+                    .start_for_owner(owner, &a.command, &cwd, a.timeout_sec)
                     .map(String::into_bytes)
             }
             CAP_PC_JOB_STATUS => {
                 let a = PcJobStatusArgs::decode(arg)?;
-                self.jobs.status(&a.id).map(String::into_bytes)
+                self.jobs
+                    .status_for_owner(owner, &a.id)
+                    .map(String::into_bytes)
             }
             CAP_PC_JOB_LOGS => {
                 let a = PcJobLogsArgs::decode(arg)?;
                 self.jobs
-                    .logs(&a.id, a.tail_bytes, a.offset)
+                    .logs_for_owner(owner, &a.id, a.tail_bytes, a.offset)
                     .map(String::into_bytes)
             }
             CAP_PC_JOB_INPUT => {
                 let a = PcJobInputArgs::decode(arg)?;
                 self.jobs
-                    .input(&a.id, &a.input, a.close_stdin)
+                    .input_for_owner(owner, &a.id, &a.input, a.close_stdin)
                     .map(String::into_bytes)
             }
             CAP_PC_JOB_KILL => {
                 let a = PcJobKillArgs::decode(arg)?;
-                self.jobs.kill(&a.id).map(String::into_bytes)
+                self.jobs
+                    .kill_for_owner(owner, &a.id)
+                    .map(String::into_bytes)
             }
             CAP_PC_PROJECTS => self.exec_projects(arg),
             _ => Err(format!("unknown cap_id {cap_id}")),
@@ -387,6 +604,9 @@ impl PcNativeWorker {
             let md = fs::metadata(&p).map_err(|e| format!("stat failed: {e}"))?;
             if md.is_dir() {
                 return Err(format!("IS_DIRECTORY: {}", p.display()));
+            }
+            if !md.is_file() {
+                return Err(format!("NOT_REGULAR_FILE: {}", p.display()));
             }
             if is_image_ext(&p) && md.len() > MAX_IMAGE_READ_BYTES {
                 return Err("IMAGE_TOO_LARGE (max 5 MiB)".to_owned());
@@ -602,19 +822,57 @@ impl PcNativeWorker {
         }
     }
 
+    fn write_atomic_no_symlink(&self, target: &Path, bytes: &[u8]) -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            if meta.file_type().is_symlink() {
+                return Err("SYMLINK_WRITE_BLOCKED: refusing to write through symlink".to_owned());
+            }
+            if meta.is_dir() {
+                return Err("IS_DIRECTORY".to_owned());
+            }
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| "missing parent directory".to_owned())?;
+        fs::create_dir_all(parent).map_err(|e| format!("MKDIR_FAIL: {e}"))?;
+        let canon_parent = fs::canonicalize(parent).map_err(|e| format!("path error: {e}"))?;
+        if !canon_parent.starts_with(&self.allowed_root) {
+            return Err("parent escapes sandbox root".to_owned());
+        }
+        let file_name = target
+            .file_name()
+            .ok_or_else(|| "missing file name".to_owned())?;
+        let final_path = canon_parent.join(file_name);
+        if let Ok(meta) = fs::symlink_metadata(&final_path) {
+            if meta.file_type().is_symlink() {
+                return Err("SYMLINK_WRITE_BLOCKED: refusing to write through symlink".to_owned());
+            }
+        }
+        let tmp_path = canon_parent.join(format!(".zep_write_{}.tmp", random_u64()));
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("WRITE_FAIL: {e}"))?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("WRITE_FAIL: {e}"));
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("WRITE_FAIL: {e}"));
+        }
+        Ok(())
+    }
+
     fn exec_write(&self, arg: &[u8]) -> Result<Vec<u8>, String> {
         let a = PcWriteArgs::decode(arg)?;
         if a.content.len() > MAX_WRITE_BYTES {
             return Err("CONTENT_TOO_LARGE (max 2 MiB)".to_owned());
         }
         let target = self.resolve_writable_path(&a.path, &a.cwd)?;
-        if target.is_dir() {
-            return Err("IS_DIRECTORY".to_owned());
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("MKDIR_FAIL: {e}"))?;
-        }
-        fs::write(&target, &a.content).map_err(|e| format!("WRITE_FAIL: {e}"))?;
+        self.write_atomic_no_symlink(&target, a.content.as_bytes())?;
         Ok(format!("WROTE {} ({} bytes)", target.display(), a.content.len()).into_bytes())
     }
 
@@ -624,6 +882,16 @@ impl PcNativeWorker {
             return Err("old_text must not be empty".to_owned());
         }
         let target = self.resolve_writable_path(&a.path, &a.cwd)?;
+        let md = fs::symlink_metadata(&target).map_err(|e| format!("READ_FAIL: {e}"))?;
+        if md.file_type().is_symlink() {
+            return Err("SYMLINK_WRITE_BLOCKED: refusing to edit symlink".to_owned());
+        }
+        if !md.is_file() {
+            return Err(format!("NOT_REGULAR_FILE: {}", target.display()));
+        }
+        if md.len() > MAX_WRITE_BYTES as u64 {
+            return Err("FILE_TOO_LARGE (max 2 MiB)".to_owned());
+        }
         let cur = fs::read_to_string(&target).map_err(|e| format!("READ_FAIL: {e}"))?;
         let count = cur.matches(&a.old_text).count();
         if count == 0 {
@@ -642,7 +910,7 @@ impl PcNativeWorker {
         if next.len() > MAX_WRITE_BYTES {
             return Err("CONTENT_TOO_LARGE (max 2 MiB)".to_owned());
         }
-        fs::write(&target, &next).map_err(|e| format!("WRITE_FAIL: {e}"))?;
+        self.write_atomic_no_symlink(&target, next.as_bytes())?;
         let n = if a.replace_all { count } else { 1 };
         Ok(format!(
             "EDITED {} ({n} replacement{})",
@@ -666,8 +934,14 @@ impl PcNativeWorker {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let out_handle = thread::spawn(move || read_capped(stdout, MAX_SHELL_OUT_BYTES));
-        let err_handle = thread::spawn(move || read_capped(stderr, MAX_SHELL_OUT_BYTES));
+        let (out_tx, out_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = out_tx.send(read_capped(stdout, MAX_SHELL_OUT_BYTES));
+        });
+        thread::spawn(move || {
+            let _ = err_tx.send(read_capped(stderr, MAX_SHELL_OUT_BYTES));
+        });
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut timed_out = false;
@@ -688,8 +962,14 @@ impl PcNativeWorker {
             }
         };
 
-        let out_bytes = out_handle.join().unwrap_or_default();
-        let err_bytes = err_handle.join().unwrap_or_default();
+        // Drain stdout/stderr with a bounded wait so orphaned grandchildren inheriting pipes
+        // can never hang `exec_shell` indefinitely.
+        let out_bytes = out_rx
+            .recv_timeout(Duration::from_millis(250))
+            .unwrap_or_default();
+        let err_bytes = err_rx
+            .recv_timeout(Duration::from_millis(250))
+            .unwrap_or_default();
 
         if timed_out {
             return Err(format!(
@@ -812,6 +1092,57 @@ fn is_image_ext(p: &Path) -> bool {
     )
 }
 
+const PDF_TOOL_TIMEOUT_MS: u64 = 15_000;
+
+fn run_command_bounded(
+    cmd: &mut Command,
+    max_stdout: usize,
+    timeout_ms: u64,
+    unavailable_tag: &str,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{unavailable_tag}: {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = out_tx.send(read_capped(stdout, max_stdout));
+    });
+    thread::spawn(move || {
+        let _ = err_tx.send(read_capped(stderr, 16 * 1024));
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{unavailable_tag}: timed out after {timeout_ms} ms"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(format!("{unavailable_tag}: wait failed: {e}")),
+        }
+    };
+    let out = out_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    let err = err_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    Ok((status.success(), out, err))
+}
+
 fn read_pdf_file(
     p: &Path,
     page: Option<u64>,
@@ -821,20 +1152,23 @@ fn read_pdf_file(
 ) -> Result<Vec<u8>, String> {
     if as_image {
         let pg = page.unwrap_or(1).max(1).to_string();
-        let out = Command::new("pdftoppm")
-            .args(["-png", "-f", &pg, "-l", &pg, "-singlefile"])
+        let mut cmd = Command::new("pdftoppm");
+        cmd.args(["-png", "-f", &pg, "-l", &pg, "-singlefile"])
             .arg(p)
-            .arg("-")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("PDF_RENDER_UNAVAILABLE (pdftoppm): {e}"))?;
-        if !out.status.success() {
+            .arg("-");
+        let (ok, stdout, stderr) = run_command_bounded(
+            &mut cmd,
+            MAX_IMAGE_READ_BYTES as usize,
+            PDF_TOOL_TIMEOUT_MS,
+            "PDF_RENDER_UNAVAILABLE (pdftoppm)",
+        )?;
+        if !ok {
             return Err(format!(
                 "PDF_RENDER_FAIL: {}",
-                String::from_utf8_lossy(&out.stderr)
+                String::from_utf8_lossy(&stderr)
             ));
         }
-        return Ok(out.stdout);
+        return Ok(stdout);
     }
 
     let mut cmd = Command::new("pdftotext");
@@ -842,19 +1176,20 @@ fn read_pdf_file(
         let s = pg.max(1).to_string();
         cmd.args(["-f", &s, "-l", &s]);
     }
-    let out = cmd
-        .arg(p)
-        .arg("-")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("PDF_EXTRACT_UNAVAILABLE (pdftotext): {e}"))?;
-    if !out.status.success() {
+    cmd.arg(p).arg("-");
+    let (ok, stdout, stderr) = run_command_bounded(
+        &mut cmd,
+        MAX_TEXT_READ_BYTES as usize,
+        PDF_TOOL_TIMEOUT_MS,
+        "PDF_EXTRACT_UNAVAILABLE (pdftotext)",
+    )?;
+    if !ok {
         return Err(format!(
             "PDF_EXTRACT_FAIL: {}",
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&stderr)
         ));
     }
-    let txt = String::from_utf8_lossy(&out.stdout);
+    let txt = String::from_utf8_lossy(&stdout);
     let off = offset.unwrap_or(1).max(1) as usize;
     let lim = limit.unwrap_or(2000).clamp(1, 5000) as usize;
     let joined: String = txt

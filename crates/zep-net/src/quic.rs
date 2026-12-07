@@ -1,14 +1,70 @@
 #![forbid(unsafe_code)]
 
-use crate::tls::{build_client_tls_config, build_server_tls_config, SelfSignedCert};
+use crate::tls::{
+    build_client_tls_config, build_client_tls_config_webpki, build_server_tls_config,
+    build_server_tls_config_with_0rtt, SelfSignedCert,
+};
 use crate::{BoxFuture, NetError, ZepFrame, ZepTransport};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig};
-use std::net::SocketAddr;
-use std::sync::Arc;
-use zep_wire::{FrameHeader, HEADER_SIZE};
+use quinn::{ClientConfig, Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig};
+use std::collections::{HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use zep_wire::{ErrorCode, FrameHeader, HEADER_SIZE};
 
 const ZEP_QUIC_ALPN: &[u8] = b"zep/1";
+
+type StrikeState = (HashSet<[u8; 32]>, VecDeque<[u8; 32]>);
+
+/// Bounded anti-replay strike register for `Noise_IK` initiator ephemeral public keys.
+/// Prevents replayed QUIC 0-RTT or network-level `Opcode::Hello` handshakes from executing twice.
+#[derive(Debug)]
+pub struct NoiseIkStrikeRegister {
+    cap: usize,
+    inner: Mutex<StrikeState>,
+}
+
+impl Default for NoiseIkStrikeRegister {
+    fn default() -> Self {
+        Self::new(8192)
+    }
+}
+
+impl NoiseIkStrikeRegister {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(64),
+            inner: Mutex::new((HashSet::new(), VecDeque::new())),
+        }
+    }
+
+    /// Returns `true` if the 32-byte initiator ephemeral key is fresh (and records it),
+    /// or `false` if it was already seen (replay!).
+    pub fn check_and_record(&self, ephemeral_pub: [u8; 32]) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (set, order) = &mut *guard;
+        if set.contains(&ephemeral_pub) {
+            return false;
+        }
+        while set.len() >= self.cap {
+            if let Some(old) = order.pop_front() {
+                set.remove(&old);
+            } else {
+                break;
+            }
+        }
+        set.insert(ephemeral_pub);
+        order.push_back(ephemeral_pub);
+        true
+    }
+}
+
+fn client_bind_addr_for(target: SocketAddr) -> SocketAddr {
+    match target.ip() {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    }
+}
 
 /// Remote `zep+quic://` server mapping each ZEP session/stream 1:1 onto QUIC bidirectional streams.
 pub struct QuicServer {
@@ -16,8 +72,20 @@ pub struct QuicServer {
 }
 
 impl QuicServer {
+    /// Binds a `zep+quic://` server with 0-RTT disabled by default (strict replay safety).
     pub fn bind(addr: SocketAddr, cert: &SelfSignedCert) -> Result<Self, NetError> {
         let tls = build_server_tls_config(cert, vec![ZEP_QUIC_ALPN.to_vec()])?;
+        Self::bind_with_tls(addr, tls)
+    }
+
+    /// Binds a `zep+quic://` server with TLS 1.3 0-RTT early data enabled (RFC 9001).
+    /// Callers MUST pair this with [`NoiseIkStrikeRegister`] on `Opcode::Hello`.
+    pub fn bind_0rtt(addr: SocketAddr, cert: &SelfSignedCert) -> Result<Self, NetError> {
+        let tls = build_server_tls_config_with_0rtt(cert, vec![ZEP_QUIC_ALPN.to_vec()], true)?;
+        Self::bind_with_tls(addr, tls)
+    }
+
+    fn bind_with_tls(addr: SocketAddr, tls: Arc<rustls::ServerConfig>) -> Result<Self, NetError> {
         let quic_tls = QuicServerConfig::try_from(tls)
             .map_err(|e| NetError::Transport(format!("quic server tls: {e}")))?;
         let server_cfg = ServerConfig::with_crypto(Arc::new(quic_tls));
@@ -30,10 +98,15 @@ impl QuicServer {
         self.endpoint.local_addr().map_err(NetError::Io)
     }
 
-    /// Accepts the next inbound QUIC connection (including 0-RTT early-data reconnects)
-    /// and its primary bidirectional ZEP stream.
-    pub async fn accept(&self) -> Result<QuicTransport, NetError> {
-        let incoming = self.endpoint.accept().await.ok_or(NetError::Closed)?;
+    /// Non-blocking accept stage: returns the raw `quinn::Incoming` immediately so servers can
+    /// spawn TLS/QUIC handshakes & `accept_bi` per-connection with timeouts (no HoL blocking).
+    pub async fn accept_incoming(&self) -> Option<Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// Completes the QUIC handshake (including bounded 0-RTT if configured) and accepts the
+    /// primary bidirectional ZEP stream. Designed to run inside a per-connection task with timeout.
+    pub async fn finish_accept(incoming: Incoming) -> Result<QuicTransport, NetError> {
         let connecting = incoming
             .accept()
             .map_err(|e| NetError::Transport(format!("quic accept start: {e}")))?;
@@ -56,6 +129,12 @@ impl QuicServer {
             epoch: 1,
         })
     }
+
+    /// Convenience helper accepting the next inbound QUIC connection inline.
+    pub async fn accept(&self) -> Result<QuicTransport, NetError> {
+        let incoming = self.accept_incoming().await.ok_or(NetError::Closed)?;
+        Self::finish_accept(incoming).await
+    }
 }
 
 /// Reusable `zep+quic://` client endpoint holding TLS 1.3 session tickets for true 0-RTT reconnect.
@@ -64,13 +143,41 @@ pub struct QuicClientEndpoint {
 }
 
 impl QuicClientEndpoint {
+    /// Creates an IPv4 (`0.0.0.0:0`) QUIC client endpoint trusting `trusted_cert_der`
+    /// (works for both loopback and WAN IPv4 targets).
     pub fn new(trusted_cert_der: &[u8]) -> Result<Self, NetError> {
+        Self::new_with_bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            trusted_cert_der,
+        )
+    }
+
+    /// Creates a QUIC client endpoint matching the IP family of `target_addr` (`0.0.0.0:0` or `[::]:0`).
+    pub fn new_for_addr(
+        target_addr: SocketAddr,
+        trusted_cert_der: &[u8],
+    ) -> Result<Self, NetError> {
+        Self::new_with_bind(client_bind_addr_for(target_addr), trusted_cert_der)
+    }
+
+    /// Creates a QUIC client endpoint trusting Mozilla WebPKI root CAs for WAN TLS endpoints.
+    pub fn new_webpki(target_addr: SocketAddr) -> Result<Self, NetError> {
+        let tls = build_client_tls_config_webpki(vec![ZEP_QUIC_ALPN.to_vec()])?;
+        let quic_tls = QuicClientConfig::try_from(tls)
+            .map_err(|e| NetError::Transport(format!("quic client tls: {e}")))?;
+        let client_cfg = ClientConfig::new(Arc::new(quic_tls));
+        let mut endpoint = Endpoint::client(client_bind_addr_for(target_addr))
+            .map_err(|e| NetError::Transport(format!("quic client bind: {e}")))?;
+        endpoint.set_default_client_config(client_cfg);
+        Ok(Self { endpoint })
+    }
+
+    fn new_with_bind(bind_addr: SocketAddr, trusted_cert_der: &[u8]) -> Result<Self, NetError> {
         let tls = build_client_tls_config(trusted_cert_der, vec![ZEP_QUIC_ALPN.to_vec()])?;
         let quic_tls = QuicClientConfig::try_from(tls)
             .map_err(|e| NetError::Transport(format!("quic client tls: {e}")))?;
         let client_cfg = ClientConfig::new(Arc::new(quic_tls));
 
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut endpoint = Endpoint::client(bind_addr)
             .map_err(|e| NetError::Transport(format!("quic client bind: {e}")))?;
         endpoint.set_default_client_config(client_cfg);
@@ -159,11 +266,25 @@ impl QuicTransport {
         trusted_cert_der: &[u8],
     ) -> Result<Self, NetError> {
         let tls = build_client_tls_config(trusted_cert_der, vec![ZEP_QUIC_ALPN.to_vec()])?;
+        Self::connect_with_tls(addr, server_name, tls).await
+    }
+
+    /// Connects to a WAN `zep+quic://` server validating certificates against Mozilla WebPKI roots.
+    pub async fn connect_webpki(addr: SocketAddr, server_name: &str) -> Result<Self, NetError> {
+        let tls = build_client_tls_config_webpki(vec![ZEP_QUIC_ALPN.to_vec()])?;
+        Self::connect_with_tls(addr, server_name, tls).await
+    }
+
+    async fn connect_with_tls(
+        addr: SocketAddr,
+        server_name: &str,
+        tls: Arc<rustls::ClientConfig>,
+    ) -> Result<Self, NetError> {
         let quic_tls = QuicClientConfig::try_from(tls)
             .map_err(|e| NetError::Transport(format!("quic client tls: {e}")))?;
         let client_cfg = ClientConfig::new(Arc::new(quic_tls));
 
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let bind_addr = client_bind_addr_for(addr);
         let mut endpoint = Endpoint::client(bind_addr)
             .map_err(|e| NetError::Transport(format!("quic client bind: {e}")))?;
         endpoint.set_default_client_config(client_cfg);
@@ -218,6 +339,9 @@ impl ZepTransport for QuicTransport {
         payload: &'a [u8],
     ) -> BoxFuture<'a, Result<(), NetError>> {
         Box::pin(async move {
+            if header.payload_len as usize != payload.len() {
+                return Err(NetError::Wire(ErrorCode::DecodeError));
+            }
             let hdr_bytes = header.encode();
             self.send
                 .write_all(&hdr_bytes)

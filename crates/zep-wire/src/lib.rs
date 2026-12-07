@@ -3,8 +3,9 @@
 pub mod canon;
 
 pub use canon::{
-    ApprovalReqPayload, ApprovalRespPayload, CodecKind, ContentPart, EventPayload, MediaType,
-    ProgressPayload, SubscribePayload, TypedResultPayload, MAX_CONTENT_PARTS,
+    decode_tlv_extensions, encode_tlv_extensions, ApprovalReqPayload, ApprovalRespPayload,
+    CodecKind, ContentPart, EventPayload, MediaType, ProgressPayload, SubscribePayload,
+    TlvExtension, TypedResultPayload, MAX_CONTENT_PARTS, MAX_TLV_EXTENSIONS,
 };
 
 use std::fmt;
@@ -26,6 +27,8 @@ pub mod flags {
     pub const SLAB: u8 = 0x20;
     /// Payload uses the normative language-neutral `ZEP-Canon` binary encoding instead of `rkyv`.
     pub const CODEC_CANON: u8 = 0x40;
+    /// On `Opcode::Result`, payload is a multimodal [`crate::TypedResultPayload`] instead of raw [`crate::ResultPayload`].
+    pub const TYPED_RESULT: u8 = 0x80;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +249,9 @@ impl FrameHeader {
         }
         let opcode = Opcode::from_u8(raw[5]).ok_or(ErrorCode::InvalidOpcode)?;
         let flags = raw[6];
+        if (flags & flags::SLAB != 0) && (flags & (flags::E2EE | flags::COMPRESSED_ZSTD) != 0) {
+            return Err(ErrorCode::DecodeError);
+        }
         let lane = Lane::from_u8(raw[7]).ok_or(ErrorCode::InvalidLane)?;
         let stream_id = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
         let payload_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
@@ -315,8 +321,8 @@ where
     rkyv::deserialize::<T, RkError>(archived).map_err(|_| ErrorCode::DecodeError)
 }
 
-/// Upper bound on entries in a `CAP_INDEX` payload.
-pub const MAX_CAP_INDEX_ENTRIES: usize = 4096;
+/// Upper bound on entries in a `CAP_INDEX` payload (aligned with SPEC.md and polyglot SDKs).
+pub const MAX_CAP_INDEX_ENTRIES: usize = 65_536;
 /// Upper bound on steps in an `EXEC_DAG` payload.
 pub const MAX_DAG_STEPS: usize = 64;
 
@@ -484,9 +490,12 @@ impl<'a> Reader<'a> {
 
 fn push_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    let len = bytes.len().min(u16::MAX as usize) as u16;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&bytes[..len as usize]);
+    let mut len = bytes.len().min(u16::MAX as usize);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&bytes[..len]);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +516,9 @@ impl ErrorPayload {
         let mut r = Reader::new(buf);
         let code = ErrorCode::from_u16(r.read_u16()?).ok_or(ErrorCode::DecodeError)?;
         let message = r.read_str()?;
+        if r.pos != buf.len() {
+            return Err(ErrorCode::DecodeError);
+        }
         Ok(Self { code, message })
     }
 }
@@ -554,9 +566,9 @@ impl SlabDescriptor {
         })
     }
 
-    /// Constant-cost integrity check of slab contents against the announced digest.
+    /// Constant-time integrity check of slab contents against the announced digest.
     pub fn verify(&self, data: &[u8]) -> bool {
-        data.len() as u64 == self.len && blake3::hash(data).as_bytes() == &self.blake3
+        data.len() as u64 == self.len && blake3::Hash::from(self.blake3) == blake3::hash(data)
     }
 }
 
@@ -1115,17 +1127,109 @@ mod tests {
         for i in 0..1_000_000u32 {
             let len = (rng.next() % 513) as usize;
             rng.fill(&mut buf[..len]);
-            // Bias a slice of inputs towards plausible headers so deeper branches execute.
+            // Bias a slice of inputs towards plausible headers covering all 19 opcodes + flags.
             if i % 8 == 0 && len >= HEADER_SIZE {
                 buf[0..4].copy_from_slice(&ZEP_MAGIC);
                 buf[4] = ZEP_VERSION;
-                buf[5] = (rng.next() % 16) as u8;
+                buf[5] = (rng.next() % 22) as u8;
+                buf[6] = (rng.next() & 0xFF) as u8;
                 buf[7] = (rng.next() % 5) as u8;
+                let plen = (len - HEADER_SIZE) as u32;
+                buf[12..16].copy_from_slice(&plen.to_le_bytes());
                 let crc = crc32c::crc32c(&buf[..28]);
                 buf[28..32].copy_from_slice(&crc.to_le_bytes());
             }
             feed_all_decoders(&buf[..len]);
         }
+    }
+
+    #[test]
+    fn audit_regression_wire_bounds_utf8_flags_and_trailing_bytes() {
+        // 1. 4-byte CAP_INDEX claiming 65,536 entries must fail without giant allocation.
+        let bomb = 65_536u32.to_le_bytes();
+        assert_eq!(
+            CapIndexPayload::decode_canon(&bomb),
+            Err(ErrorCode::DecodeError)
+        );
+
+        // 2. 5,000-entry CAP_INDEX round-trips identically (parity with SPEC/Python/TS).
+        let big = CapIndexPayload {
+            entries: (1..=5_000u32)
+                .map(|i| CapIndexEntry {
+                    cap_id: i,
+                    name: format!("c{i}"),
+                    tags: "t".into(),
+                    schema_blake3: [0x11; 32],
+                })
+                .collect(),
+        };
+        assert_eq!(
+            CapIndexPayload::decode_canon(&big.encode_canon())
+                .unwrap()
+                .entries
+                .len(),
+            5_000
+        );
+
+        // 3. Mid-codepoint UTF-8 string > 64 KiB must never emit invalid UTF-8.
+        let long_utf8 = "€".repeat(25_000); // 75,000 bytes (3 bytes/char)
+        let ep = ErrorPayload {
+            code: ErrorCode::ExecFailed,
+            message: long_utf8.clone(),
+        };
+        let dec_ep = ErrorPayload::decode(&ep.encode()).unwrap();
+        assert!(dec_ep.message.len() <= u16::MAX as usize);
+        assert!(dec_ep.message.chars().all(|c| c == '€'));
+
+        let prog = ProgressPayload {
+            stream_id: 1,
+            completed: 1,
+            total: 2,
+            stage: long_utf8,
+        };
+        let dec_prog = ProgressPayload::decode_canon(&prog.encode_canon()).unwrap();
+        assert!(dec_prog.stage.len() <= u16::MAX as usize);
+
+        // 4. ErrorPayload rejects trailing bytes.
+        let mut padded = ErrorPayload {
+            code: ErrorCode::BadCrc,
+            message: "x".into(),
+        }
+        .encode();
+        padded.push(0x99);
+        assert_eq!(ErrorPayload::decode(&padded), Err(ErrorCode::DecodeError));
+
+        // 5. Conflicting SLAB | E2EE and SLAB | COMPRESSED_ZSTD rejected.
+        let bad_flag1 = FrameHeader::new(
+            Opcode::Result,
+            flags::SLAB | flags::E2EE,
+            Lane::ToolCall,
+            1,
+            40,
+            1,
+            1,
+        )
+        .encode();
+        assert_eq!(FrameHeader::decode(&bad_flag1), Err(ErrorCode::DecodeError));
+        let bad_flag2 = FrameHeader::new(
+            Opcode::Result,
+            flags::SLAB | flags::COMPRESSED_ZSTD,
+            Lane::ToolCall,
+            1,
+            40,
+            1,
+            1,
+        )
+        .encode();
+        assert_eq!(FrameHeader::decode(&bad_flag2), Err(ErrorCode::DecodeError));
+
+        // 6. TypedResultPayload rejects non-zero reserved byte.
+        let mut typed_raw = TypedResultPayload::ok_text("hi").encode_canon();
+        typed_raw[9] = 0x01; // reserved byte
+        assert_eq!(
+            TypedResultPayload::decode_canon(&typed_raw),
+            Err(ErrorCode::DecodeError)
+        );
     }
 
     #[test]

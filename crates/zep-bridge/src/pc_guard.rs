@@ -18,9 +18,15 @@ const SECRET_BASENAMES: &[&str] = &[
     ".git-credentials",
     ".netrc",
     ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
     ".pypirc",
     "wallet.dat",
     "keystore",
+    "kubeconfig",
+    "terraform.tfstate",
+    "terraform.tfstate.backup",
+    "terraform.tfvars",
     "credentials.json",
     "service-account.json",
     "secrets.json",
@@ -32,13 +38,10 @@ const SECRET_BASENAMES: &[&str] = &[
     ".my.cnf",
     ".boto",
     ".aws",
+    ".vault-token",
+    ".dockerconfigjson",
     ".emulator_console_auth_token",
     ".agentrouter_key",
-    ".5agent-dev-secrets",
-    "aws_ssh_key",
-    "proton-authenticator-backup-2026-10-10",
-    "vault-data-backup-2026-10-15.tar.gz",
-    "vault scret.zip",
     ".claude.json",
     "tunnel-credentials.json",
     "keys.json",
@@ -51,8 +54,6 @@ const SECRET_DIR_PARTS: &[&str] = &[
     "wallets",
     "keystore",
     ".password-store",
-    "personal_all_recovry_code",
-    "vault scret",
     ".proton",
     "proton drive",
     "authenticator",
@@ -62,15 +63,22 @@ const SECRET_DIR_PARTS: &[&str] = &[
     ".aws",
     ".kube",
     ".azure",
+    ".docker",
     ".cloudflared",
     ".codex",
     ".claude",
 ];
 
 const SECRET_EXTS: &[&str] = &[
-    "pem", "key", "p12", "pfx", "ppk", "kdbx", "kwallet", "gpg", "asc",
+    "pem", "key", "p12", "pfx", "ppk", "kdbx", "kwallet", "gpg", "asc", "cer", "crt", "jks",
+    "keystore", "pk8", "der", "env", "tfvars", "tfstate",
 ];
-const SECRET_PATH_FRAGMENTS: &[&str] = &["/.config/gcloud", "/.config/gh", "/.config/cloudflare"];
+const SECRET_PATH_FRAGMENTS: &[&str] = &[
+    "/.config/gcloud",
+    "/.config/gh",
+    "/.config/cloudflare",
+    "/.docker/config.json",
+];
 const PERSISTENCE_BASENAMES: &[&str] = &[
     ".bashrc",
     ".bash_profile",
@@ -92,29 +100,17 @@ pub fn looks_secret(rel: &Path) -> bool {
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
     static ANCESTOR_RE: OnceLock<Regex> = OnceLock::new();
 
-    let s = format!("/{}", rel.to_string_lossy().to_lowercase());
+    let s = format!(
+        "/{}",
+        rel.to_string_lossy().replace('\\', "/").to_lowercase()
+    );
     let base = rel
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
 
-    if base == "rules.md" || base == "guidelines.md" {
-        return false;
-    }
-    if SECRET_BASENAMES.contains(&base.as_str()) || base.starts_with(".env") {
-        return true;
-    }
-    if let Some(ext) = Path::new(&base).extension() {
-        if SECRET_EXTS.contains(&ext.to_string_lossy().as_ref()) {
-            return true;
-        }
-    }
-    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
-        .iter()
-        .any(|p| base.starts_with(p))
-    {
-        return true;
-    }
+    // Always evaluate secret directory/fragment ancestry FIRST so files named `rules.md` or
+    // `guidelines.md` placed inside `~/.ssh/` or `~/.aws/` can NEVER bypass secret blocking.
     if SECRET_PATH_FRAGMENTS.iter().any(|f| s.contains(f)) {
         return true;
     }
@@ -125,6 +121,38 @@ pub fn looks_secret(rel: &Path) -> bool {
                 return true;
             }
         }
+    }
+    if let Some(parent) = rel.parent() {
+        for c in parent.components() {
+            if let Component::Normal(n) = c {
+                let n = n.to_string_lossy().to_lowercase();
+                if cached(&ANCESTOR_RE, r"secret|recover|password|wallet|vault").is_match(&n) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if base == "rules.md" || base == "guidelines.md" {
+        return false;
+    }
+    if SECRET_BASENAMES.contains(&base.as_str()) || base.starts_with(".env") {
+        return true;
+    }
+    // Check EVERY dot-separated segment after the stem so `server.pem.bak` or `prod.env.local`
+    // cannot evade extension detection.
+    if base.contains('.') {
+        for seg in base.split('.').skip(1) {
+            if SECRET_EXTS.contains(&seg) {
+                return true;
+            }
+        }
+    }
+    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+        .iter()
+        .any(|p| base.starts_with(p))
+    {
+        return true;
     }
     if cached(
         &TOKEN_RE,
@@ -143,16 +171,6 @@ pub fn looks_secret(rel: &Path) -> bool {
     .is_match(&base)
     {
         return true;
-    }
-    if let Some(parent) = rel.parent() {
-        for c in parent.components() {
-            if let Component::Normal(n) = c {
-                let n = n.to_string_lossy().to_lowercase();
-                if cached(&ANCESTOR_RE, r"secret|recover|password|wallet|vault").is_match(&n) {
-                    return true;
-                }
-            }
-        }
     }
     false
 }
@@ -199,8 +217,9 @@ fn destructive() -> &'static Vec<Regex> {
     static V: OnceLock<Vec<Regex>> = OnceLock::new();
     V.get_or_init(|| {
         compile(&[
-            r"\brm\s+(-[a-zA-Z-]+\s+)*(/|~|\$HOME|/\*|~/\*)(\s|$)",
+            r"\brm\s+(-[a-zA-Z-]+\s+)*(/+|~|\$HOME|/+\*|~/\*)(\s|$)",
             r"--no-preserve-root",
+            r"\bfind\s+(/+|~)\s+[^;|&]*(-delete|-exec\s+rm\b)",
             r"\bmkfs(\.\w+)?\b",
             r"\bdd\b[^;|&]*\bof=/dev/(sd|nvme|hd|vd|mmcblk|loop)",
             r":\(\)\s*\{\s*:\|:&\s*\}\s*;\s*:",
@@ -211,7 +230,7 @@ fn destructive() -> &'static Vec<Regex> {
             r"\bshred\s+/dev",
             r"\bchmod\s+(-[a-zA-Z]+\s+)*[0-7]*777\s+/",
             r"\bchown\s+.*\s+/etc/",
-            r"(curl|wget)[^;|&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
+            r"(curl|wget)[^;|&]*\|\s*(sudo\s+)?(/[^\s|]+/)?(ba|z|da)?sh\b",
             r">\s*/etc/",
             r">\s*/dev/(sd|nvme|hd|vd|mmcblk)",
         ])
@@ -222,16 +241,16 @@ fn secret_cmd() -> &'static Vec<Regex> {
     static V: OnceLock<Vec<Regex>> = OnceLock::new();
     V.get_or_init(|| {
         compile(&[
-            r"\b(id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|git-credentials|seed phrase|mnemonic)\b",
+            r"\b(id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|git-credentials|seed phrase|mnemonic|kubeconfig|terraform\.tfstate|terraform\.tfvars)\b",
             r"\.boto\b",
             r"\.ssh\b",
-            r"\.gnupg|\.password-store|Personal_all_Recovry_code|Vault Scret|proton-authenticator|AWS_SSH_KEY",
-            r"(^|[^A-Za-z0-9_])\.(env|npmrc|pypirc|netrc|pgpass|my\.cnf)\b",
+            r"\.gnupg|\.password-store|\.docker/config\.json|proton-authenticator|aws_ssh_key",
+            r"(^|[^A-Za-z0-9_])\.(env|npmrc|yarnrc|pypirc|netrc|pgpass|my\.cnf|vault-token)\b",
             r"\.env\.[A-Za-z0-9_]+",
-            r"\.(pem|key|p12|pfx|ppk|kdbx|kwallet|gpg|asc)(\s|$|;|&|\||\)|>|<)",
+            r"\.(pem|key|p12|pfx|ppk|kdbx|kwallet|gpg|asc|cer|crt|jks|pk8|der)(\.[A-Za-z0-9_]+)?(\s|$|;|&|\||\)|>|<)",
             r"\.config/(gcloud|gh|cloudflare)\b",
             r"\.cloudflared\b|\.claude(\.json|/)|\.codex\b|\.gemini/\S*(token|oauth|cred)",
-            r"PC_MCP/data|PC-Control/data|pc-mcp\.db|pc-control\.db|keys\.json|tunnel-credentials",
+            r"\b(keys\.json|tunnel-credentials\.json)\b",
             r"/proc/[0-9a-z]+/(environ|mem|fd|maps)",
             r"\.(bashrc|bash_profile|bash_login|bash_logout|zshrc|zprofile|zshenv)\b",
             r"(^|[^A-Za-z0-9_])\.profile\b",
@@ -260,7 +279,7 @@ fn obfuscation() -> &'static (Regex, Regex) {
         (
             Regex::new(r"\b(base64\s+(-d|--decode)|xxd\s+-r|openssl\s+enc\s+.*-d)\b").unwrap(),
             Regex::new(
-                r"(\$\(|`|\|\s*(ba|z|da)?sh\b|\beval\b|\b(ba|z|da)?sh\s+-c\b|\bsource\b|\bexec\b)",
+                r"(\$\(|`|\|\s*(/[^\s|]+/)?(ba|z|da)?sh\b|\beval\b|\b(/[^\s]+/)?(ba|z|da)?sh\s+-c\b|\bsource\b|\bexec\b|\b(python3?|perl|node)\s+-[ce]\b)",
             )
             .unwrap(),
         )
@@ -279,12 +298,25 @@ pub fn truncate_utf8(s: &str, max: usize) -> String {
 }
 
 fn check_shell_policy(raw: &str) -> Result<(), String> {
-    // de-obfuscate quoting: s'u'do, su"do", s\udo, `sudo`
-    let norm: String = raw
-        .chars()
-        .map(|c| if c == '`' { ' ' } else { c })
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect();
+    // De-obfuscate quoting: s'u'do, su"do", s\udo, $'s'udo, `sudo`, and collapse repeated slashes.
+    let de_ansi = raw.replace("$'", "'").replace("$\"", "\"");
+    let mut norm = String::with_capacity(de_ansi.len());
+    let mut prev_slash = false;
+    for c in de_ansi.chars() {
+        let ch = if c == '`' { ' ' } else { c };
+        if matches!(ch, '\'' | '"' | '\\') {
+            continue;
+        }
+        if ch == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        norm.push(ch);
+    }
 
     for tok in norm.split(|c: char| {
         !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+' | '@'))

@@ -4,3 +4,5 @@
 *.md text eol=lf
 *.yml text eol=lf
 *.svg text eol=lf
+*.bin binary
+spec/vectors/* binary

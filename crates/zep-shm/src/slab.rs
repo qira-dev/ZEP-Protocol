@@ -67,7 +67,7 @@ pub(crate) fn send_fd_with_bytes(stream: &UnixStream, fd: RawFd, bytes: &[u8]) -
             fd_bytes,
         );
     }
-    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -103,23 +103,32 @@ pub(crate) fn recv_fd_with_bytes(stream: &UnixStream, buf: &mut [u8]) -> io::Res
     }
 
     let mut first: Option<OwnedFd> = None;
+    let header_len = unsafe { libc::CMSG_LEN(0) as usize };
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let payload =
-                    ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
-                let count = payload / size_of::<RawFd>();
-                for i in 0..count {
-                    let raw = ptr::read_unaligned((libc::CMSG_DATA(cmsg) as *const RawFd).add(i));
-                    let owned = OwnedFd::from_raw_fd(raw);
-                    if first.is_none() {
-                        first = Some(owned);
-                    } // else: dropped => closed
+                let cmsg_len = (*cmsg).cmsg_len;
+                if cmsg_len >= header_len {
+                    let payload = cmsg_len - header_len;
+                    let count = payload / size_of::<RawFd>();
+                    for i in 0..count {
+                        let raw =
+                            ptr::read_unaligned((libc::CMSG_DATA(cmsg) as *const RawFd).add(i));
+                        if raw >= 0 {
+                            let owned = OwnedFd::from_raw_fd(raw);
+                            if first.is_none() {
+                                first = Some(owned);
+                            } // else: dropped => closed
+                        }
+                    }
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
+    }
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(invalid("truncated SCM_RIGHTS control message (MSG_CTRUNC)"));
     }
     if (n as usize) != buf.len() {
         return Err(invalid("short slab descriptor message"));
@@ -254,7 +263,7 @@ impl SealedSlabView {
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(invalid("slab fd is not a regular file"));
         }
-        if st.st_size as u64 != announced {
+        if st.st_size < 0 || st.st_size as u64 != announced {
             return Err(invalid("slab size does not match announced length"));
         }
 

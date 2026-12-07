@@ -35,7 +35,10 @@ pub fn import_mcp_tools_json(
         };
         let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
         let tags = infer_tags(name, desc, "mcp");
-        let schema_bytes = serde_json::to_vec(t).map_err(|e| e.to_string())?;
+        // Store the tool's `inputSchema` JSON Schema directly when present (falling back to full
+        // tool object only when `inputSchema` is absent).
+        let schema_val = t.get("inputSchema").unwrap_or(t);
+        let schema_bytes = serde_json::to_vec(schema_val).map_err(|e| e.to_string())?;
         registry.register(next_id, name, tags, schema_bytes);
         next_id += 1;
         imported += 1;

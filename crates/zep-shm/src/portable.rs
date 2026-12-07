@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
 use zep_wire::{ErrorCode, FrameHeader, Lane, Opcode, HEADER_SIZE};
 
 pub const DEFAULT_RING_SIZE: usize = 8 * 1024 * 1024;
@@ -47,15 +48,122 @@ pub struct ShmChannel {
     epoch: u32,
 }
 
+/// Independent TX half of a split portable [`ShmChannel`].
+pub struct ShmSender {
+    tx: TcpStream,
+}
+
+impl ShmSender {
+    pub fn send_raw_frame(&self, header: &FrameHeader, payload: &[u8]) -> io::Result<()> {
+        if header.payload_len as usize != payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "header payload_len does not match payload slice length",
+            ));
+        }
+        let mut tx = &self.tx;
+        let hdr_bytes = header.encode();
+        tx.write_all(&hdr_bytes)?;
+        if !payload.is_empty() {
+            tx.write_all(payload)?;
+        }
+        tx.flush()
+    }
+
+    pub fn mark_dead(&self) {
+        let _ = self.tx.shutdown(Shutdown::Both);
+    }
+}
+
+impl Drop for ShmSender {
+    fn drop(&mut self) {
+        let _ = self.tx.shutdown(Shutdown::Write);
+    }
+}
+
+/// Independent RX half of a split portable [`ShmChannel`].
+pub struct ShmReceiver {
+    rx: TcpStream,
+}
+
+impl ShmReceiver {
+    pub fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<FrameHeader, ShmError> {
+        let mut rx = &self.rx;
+        let mut hdr_buf = [0u8; HEADER_SIZE];
+        rx.read_exact(&mut hdr_buf)?;
+        let hdr = FrameHeader::decode(&hdr_buf).map_err(ShmError::Wire)?;
+        buf.clear();
+        buf.resize(hdr.payload_len as usize, 0);
+        if !buf.is_empty() {
+            rx.read_exact(buf)?;
+        }
+        Ok(hdr)
+    }
+
+    pub fn recv_frame_into_or_dead(
+        &self,
+        buf: &mut Vec<u8>,
+        _peer: &PidMonitor,
+    ) -> Result<FrameHeader, ShmError> {
+        self.recv_frame_into(buf)
+    }
+
+    pub fn peer_pid(&self) -> u32 {
+        std::process::id()
+    }
+
+    pub fn mark_dead(&self) {
+        let _ = self.rx.shutdown(Shutdown::Both);
+    }
+}
+
 impl ShmChannel {
-    /// Creates a connected local `(server, client)` channel pair on macOS and Windows.
+    /// Creates an authenticated local `(server, client)` channel pair on macOS and Windows.
+    /// Verifies both client peer address and a 16-byte CSPRNG rendezvous token so a rogue
+    /// local process racing to connect to the ephemeral loopback socket cannot hijack the pair.
     pub fn pair(_ring_size: usize, epoch: u32) -> io::Result<(Self, Self)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        let cli_stream = TcpStream::connect(addr)?;
-        let (srv_stream, _) = listener.accept()?;
+
+        let mut token = [0u8; 16];
+        getrandom::fill(&mut token).map_err(|e| io::Error::other(format!("csprng failed: {e}")))?;
+
+        let mut cli_stream = TcpStream::connect(addr)?;
         cli_stream.set_nodelay(true)?;
-        srv_stream.set_nodelay(true)?;
+        let cli_local = cli_stream.local_addr()?;
+        cli_stream.write_all(&token)?;
+        cli_stream.flush()?;
+
+        let mut srv_stream_opt = None;
+        for _ in 0..16 {
+            let (mut candidate, peer_addr) = listener.accept()?;
+            if peer_addr != cli_local {
+                let _ = candidate.shutdown(Shutdown::Both);
+                continue;
+            }
+            candidate.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut got = [0u8; 16];
+            if candidate.read_exact(&mut got).is_ok() {
+                let mut diff = 0u8;
+                for (a, b) in token.iter().zip(got.iter()) {
+                    diff |= a ^ b;
+                }
+                if diff == 0 {
+                    candidate.set_read_timeout(None)?;
+                    candidate.set_nodelay(true)?;
+                    srv_stream_opt = Some(candidate);
+                    break;
+                }
+            }
+            let _ = candidate.shutdown(Shutdown::Both);
+        }
+
+        let srv_stream = srv_stream_opt.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "failed to authenticate local loopback rendezvous",
+            )
+        })?;
 
         let srv = Self {
             tx: srv_stream.try_clone()?,
@@ -72,6 +180,10 @@ impl ShmChannel {
         Ok((srv, cli))
     }
 
+    pub fn split(self) -> (ShmSender, ShmReceiver) {
+        (ShmSender { tx: self.tx }, ShmReceiver { rx: self.rx })
+    }
+
     pub fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
@@ -82,6 +194,12 @@ impl ShmChannel {
     }
 
     pub fn send_raw_frame(&self, header: &FrameHeader, payload: &[u8]) -> io::Result<()> {
+        if header.payload_len as usize != payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "header payload_len does not match payload slice length",
+            ));
+        }
         let mut tx = &self.tx;
         let hdr_bytes = header.encode();
         tx.write_all(&hdr_bytes)?;
@@ -99,16 +217,10 @@ impl ShmChannel {
         stream_id: u32,
         payload: &[u8],
     ) -> io::Result<u64> {
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "payload exceeds u32::MAX"))?;
         let seq = self.next_seq();
-        let hdr = FrameHeader::new(
-            opcode,
-            flags,
-            lane,
-            stream_id,
-            payload.len() as u32,
-            seq,
-            self.epoch,
-        );
+        let hdr = FrameHeader::new(opcode, flags, lane, stream_id, payload_len, seq, self.epoch);
         self.send_raw_frame(&hdr, payload)?;
         Ok(seq)
     }

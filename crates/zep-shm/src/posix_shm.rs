@@ -7,10 +7,11 @@
 
 use std::ffi::CString;
 use std::io;
+use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SHM_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Hard upper bound on a single POSIX shared-memory segment (256 MiB).
+pub const MAX_POSIX_SHM_SIZE: usize = 256 * 1024 * 1024;
 
 #[cfg(target_vendor = "apple")]
 unsafe fn call_shm_open(
@@ -30,6 +31,16 @@ unsafe fn call_shm_open(
     libc::shm_open(name, oflag, mode)
 }
 
+fn random_shm_name() -> io::Result<CString> {
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).map_err(|e| io::Error::other(format!("csprng failed: {e}")))?;
+    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    // 20 bytes total ("/zp_" + 16 hex), strictly < 31-byte macOS PSHMNAMLEN.
+    let raw_name = format!("/zp_{hex}");
+    CString::new(raw_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid posix shm name"))
+}
+
 /// A POSIX shared-memory segment backed by `shm_open` + `mmap(MAP_SHARED)`.
 /// Automatically unmaps, closes, and unlinks (when owned) on `Drop`.
 pub struct PosixShmSegment {
@@ -43,29 +54,42 @@ pub struct PosixShmSegment {
 unsafe impl Send for PosixShmSegment {}
 
 impl PosixShmSegment {
-    /// Creates a new owner-only (`0600`) POSIX shared-memory segment of `len` bytes.
+    /// Creates a new owner-only (`0600`) POSIX shared-memory segment of `len` bytes
+    /// using an unguessable CSPRNG name.
     pub fn create(len: usize) -> io::Result<Self> {
-        if len == 0 {
+        if len == 0 || len > MAX_POSIX_SHM_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "posix shm length must be > 0",
+                "posix shm length must be in 1..=MAX_POSIX_SHM_SIZE",
             ));
         }
-        let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let raw_name = format!("/zp_{}_{}", std::process::id(), seq);
-        let name = CString::new(raw_name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid posix shm name"))?;
-
-        let fd = unsafe {
-            call_shm_open(
-                name.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        let mut last_err = None;
+        let mut created = None;
+        for _ in 0..8 {
+            let name = random_shm_name()?;
+            let fd = unsafe {
+                call_shm_open(
+                    name.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                    0o600,
+                )
+            };
+            if fd >= 0 {
+                created = Some((name, fd));
+                break;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                last_err = Some(e);
+                continue;
+            }
+            return Err(e);
         }
+        let (name, fd) = created.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "shm name collision")
+            })
+        })?;
 
         if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
             let e = io::Error::last_os_error();
@@ -104,12 +128,19 @@ impl PosixShmSegment {
         })
     }
 
-    /// Attaches read-only to an existing POSIX shared-memory segment by name.
+    /// Attaches read-only to an existing POSIX shared-memory segment by name after verifying
+    /// via `fstat` that the backing object is at least `len` bytes (preventing `SIGBUS`).
     pub fn attach_readonly(name_str: &str, len: usize) -> io::Result<Self> {
-        if len == 0 {
+        if len == 0 || len > MAX_POSIX_SHM_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "posix shm length must be > 0",
+                "posix shm length must be in 1..=MAX_POSIX_SHM_SIZE",
+            ));
+        }
+        if !name_str.starts_with('/') || name_str.len() >= 31 || name_str[1..].contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid posix shm name format",
             ));
         }
         let name = CString::new(name_str)
@@ -118,6 +149,21 @@ impl PosixShmSegment {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+
+        let mut st: libc::stat = unsafe { MaybeUninit::zeroed().assume_init() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            let e = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        if st.st_size < 0 || (st.st_size as u64) < (len as u64) {
+            unsafe { libc::close(fd) };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "posix shm backing segment smaller than requested len (SIGBUS guard)",
+            ));
+        }
+
         let mapped = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -154,6 +200,18 @@ impl PosixShmSegment {
         self.len == 0
     }
 
+    /// Snapshot-copies the segment into an owned `Vec<u8>`. Prefer this over [`Self::as_slice`]
+    /// when reading from a peer-created segment so callers never double-fetch shared memory.
+    pub fn read_copy(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.len];
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr, out.as_mut_ptr(), self.len);
+        }
+        out
+    }
+
+    /// Borrows the mapped segment as a byte slice. Only sound when protocol synchronization
+    /// guarantees the producer has stopped mutating the segment prior to publication.
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -190,11 +248,17 @@ mod tests {
         let mut writer = PosixShmSegment::create(4096).unwrap();
         let name = writer.name().to_owned();
         assert!(name.len() < 31, "name must respect macOS PSHMNAMLEN");
+        assert!(name.starts_with("/zp_"));
         writer.as_mut_slice().unwrap()[0..11].copy_from_slice(b"ZEP-POSIX4!");
 
         let mut reader = PosixShmSegment::attach_readonly(&name, 4096).unwrap();
+        assert_eq!(&reader.read_copy()[0..11], b"ZEP-POSIX4!");
         assert_eq!(&reader.as_slice()[0..11], b"ZEP-POSIX4!");
         assert!(reader.as_mut_slice().is_err());
+
+        // Oversize attach must be rejected via fstat before mmap (anti-SIGBUS).
+        let oversize = PosixShmSegment::attach_readonly(&name, 8192);
+        assert!(oversize.is_err());
 
         drop(reader);
         drop(writer);

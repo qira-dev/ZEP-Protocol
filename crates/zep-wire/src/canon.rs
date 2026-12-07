@@ -171,6 +171,10 @@ impl TypedResultPayload {
         if count > MAX_CONTENT_PARTS {
             return Err(ErrorCode::DecodeError);
         }
+        // Minimum bytes per ContentPart: media_type(2) + slab_flag(1) + reserved(1) + len(4) = 8
+        if count.checked_mul(8).is_none_or(|need| need > r.remaining()) {
+            return Err(ErrorCode::DecodeError);
+        }
         let mut parts = Vec::with_capacity(count);
         for _ in 0..count {
             let mt = MediaType::from_u16(r.read_u16()?).ok_or(ErrorCode::DecodeError)?;
@@ -178,7 +182,10 @@ impl TypedResultPayload {
             if slab_flag > 1 {
                 return Err(ErrorCode::DecodeError);
             }
-            let _reserved = r.read_u8()?;
+            let reserved = r.read_u8()?;
+            if reserved != 0 {
+                return Err(ErrorCode::DecodeError);
+            }
             let data = r.read_bytes()?;
             if slab_flag == 1 && data.len() != SlabDescriptor::ENCODED_LEN {
                 return Err(ErrorCode::DecodeError);
@@ -408,7 +415,14 @@ impl CapIndexPayload {
         if count > MAX_CAP_INDEX_ENTRIES {
             return Err(ErrorCode::DecodeError);
         }
-        let mut entries = Vec::with_capacity(count);
+        // Minimum bytes per CapIndexEntry: cap_id(4) + blake3(32) + name_len(2) + tags_len(2) = 40
+        if count
+            .checked_mul(40)
+            .is_none_or(|need| need > r.remaining())
+        {
+            return Err(ErrorCode::DecodeError);
+        }
+        let mut entries = Vec::with_capacity(count.min(256));
         for _ in 0..count {
             let cap_id = r.read_u32()?;
             let schema_blake3 = r.read_hash()?;
@@ -495,6 +509,13 @@ impl ExecDagRequest {
         if count > MAX_DAG_STEPS {
             return Err(ErrorCode::DecodeError);
         }
+        // Minimum bytes per DagStep: cap_id(4) + blake3(32) + arg_len(4) = 40
+        if count
+            .checked_mul(40)
+            .is_none_or(|need| need > r.remaining())
+        {
+            return Err(ErrorCode::DecodeError);
+        }
         let mut steps = Vec::with_capacity(count);
         for _ in 0..count {
             let cap_id = r.read_u32()?;
@@ -541,6 +562,10 @@ struct CanonReader<'a> {
 impl<'a> CanonReader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], ErrorCode> {
@@ -614,12 +639,58 @@ impl<'a> CanonReader<'a> {
 
 fn push_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    let len = bytes.len().min(u16::MAX as usize) as u16;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&bytes[..len as usize]);
+    let mut len = bytes.len().min(u16::MAX as usize);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&bytes[..len]);
 }
 
 fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    out.extend_from_slice(b);
+    let len = b.len().min(u32::MAX as usize) as u32;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&b[..len as usize]);
+}
+
+// ---------- Forward-Compatible TLV Extension Block (v4.1+ Evolution) ----------
+
+pub const MAX_TLV_EXTENSIONS: usize = 64;
+
+/// Forward-compatible optional TLV extension entry (`u16 tag || u32 len || bytes`).
+/// Unknown tags MUST be skipped safely by older peers when negotiated via `HELLO` capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlvExtension {
+    pub tag: u16,
+    pub value: Vec<u8>,
+}
+
+pub fn encode_tlv_extensions(exts: &[TlvExtension]) -> Vec<u8> {
+    let count = exts.len().min(MAX_TLV_EXTENSIONS) as u16;
+    let mut out = Vec::with_capacity(2 + count as usize * 8);
+    out.extend_from_slice(&count.to_le_bytes());
+    for e in exts.iter().take(count as usize) {
+        out.extend_from_slice(&e.tag.to_le_bytes());
+        push_bytes(&mut out, &e.value);
+    }
+    out
+}
+
+pub fn decode_tlv_extensions(buf: &[u8]) -> Result<Vec<TlvExtension>, ErrorCode> {
+    let mut r = CanonReader::new(buf);
+    let count = r.read_u16()? as usize;
+    if count > MAX_TLV_EXTENSIONS {
+        return Err(ErrorCode::DecodeError);
+    }
+    if count.checked_mul(6).is_none_or(|need| need > r.remaining()) {
+        return Err(ErrorCode::DecodeError);
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tag = r.read_u16()?;
+        let value = r.read_bytes()?;
+        out.push(TlvExtension { tag, value });
+    }
+    r.finish()?;
+    Ok(out)
 }

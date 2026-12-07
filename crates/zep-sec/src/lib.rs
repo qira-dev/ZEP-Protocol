@@ -15,15 +15,16 @@ pub mod pinning;
 use std::fmt;
 use zep_wire::ErrorCode;
 
-pub use approval::{sign_approval, verify_approval};
+pub use approval::{sign_approval, sign_approval_bound, verify_approval, verify_approval_bound};
 
 pub use capability::{
+    encode_auth_with_pop, is_safe_path_within, verify_auth_with_pop, verify_domain_message,
     AttenuationBlock, AuthorityKeypair, CapabilityScope, CapabilityToken, RateLimiter,
     VerifiedCapability,
 };
 pub use noise::{
-    NoiseHandshake, NoisePattern, NoiseRole, NoiseSession, StaticKeypair, AEAD_TAG_LEN,
-    DEFAULT_REKEY_FRAMES, DEFAULT_REKEY_SECS,
+    random_bytes, random_u64, NoiseHandshake, NoisePattern, NoiseRole, NoiseSession, StaticKeypair,
+    AEAD_TAG_LEN, DEFAULT_REKEY_FRAMES, DEFAULT_REKEY_SECS,
 };
 pub use pinning::{hash_schema, verify_schema_pin};
 

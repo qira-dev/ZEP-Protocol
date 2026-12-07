@@ -83,19 +83,21 @@ All multi-byte integer fields are encoded in **little-endian** byte order. Every
   - `0x04 = END_STREAM` — Terminal frame on `stream_id`.
   - `0x08 = PRIORITY_HIGH` — Elevated scheduling hint within lane.
   - `0x10 = BATCH_DAG` — Payload belongs to an `EXEC_DAG` pipeline.
-  - `0x20 = SLAB` — Local-only immutable `F_SEAL_WRITE` `memfd` slab descriptor passed via `SCM_RIGHTS`.
+  - `0x20 = SLAB` — Local-only immutable `F_SEAL_WRITE` `memfd` slab descriptor passed via `SCM_RIGHTS` (**MUST NOT** be combined with `E2EE` or `COMPRESSED_ZSTD`).
   - `0x40 = CODEC_CANON` — Payload uses normative language-neutral `ZEP-Canon` encoding (when unset, legacy Rust `rkyv` + `bytecheck` fast path is used).
+  - `0x80 = TYPED_RESULT` — `RESULT` frame carries a multimodal `TypedResultPayload` rather than a plain `ResultPayload`.
 - **Priority Lanes:** `0 = Control` > `1 = Interactive` > `2 = ToolCall` > `3 = BulkStream`. Schedulers **MUST** dequeue higher-priority lanes before lower-priority lanes.
 
 ### 2.3 Normative `ZEP-Canon` Binary Grammar
 
 All integers are unsigned little-endian. Primitive helpers:
-- `str`: `u16_le len || utf8_bytes[len]` (strict UTF-8 validation required).
+- `str`: `u16_le len || utf8_bytes[len]` (strict UTF-8 validation required; encoders truncating oversized strings **MUST** preserve valid UTF-8 character boundaries).
 - `bytes`: `u32_le len || raw_bytes[len]`.
 - `hash32`: exact 32 raw bytes (`BLAKE3`).
-- Receivers **MUST** reject trailing unparsed bytes with `DecodeError(12)`.
+- `TlvExtension` (optional forward-compatible extension blocks): `u16_le count || count * (u16_le tag || u32_le len || bytes[len])`.
+- Receivers **MUST** check remaining byte counts before pre-allocating collections and **MUST** reject trailing unparsed bytes with `DecodeError(12)`.
 
-| Payload | Exact `ZEP-Canon` Byte Layout | Golden Vector |
+| Payload | Exact `ZEP-Canon` / Wire Byte Layout | Golden Vector |
 | :--- | :--- | :--- |
 | `CapIndexPayload` | `u32 count` (`<= 65536`) `|| count * (u32 cap_id || hash32 schema_blake3 || str name || str tags)` | `spec/vectors/cap_index_canon.bin` |
 | `CapSchemaResponse` | `u32 cap_id || hash32 schema_blake3 || bytes schema_bytes` | `spec/vectors/cap_schema_canon.bin` |
@@ -108,6 +110,10 @@ All integers are unsigned little-endian. Primitive helpers:
 | `EventPayload` | `u32 sub_id || u64 revision || u16 media_type || str uri || bytes data` | `spec/vectors/event_canon.bin` |
 | `ApprovalReqPayload` | `u64 approval_id || u32 cap_id || hash32 args_blake3 || str summary` | `spec/vectors/approval_req_canon.bin` |
 | `ApprovalRespPayload` | Fixed 113 B: `u64 approval_id || u8 approved [0..=1] || u64 expires_at_unix || pubkey[32] || sig[64]` | `spec/vectors/approval_resp_canon.bin` |
+| `ErrorPayload` | `u16 error_code || u16 msg_len || utf8_bytes[msg_len]` (no trailing bytes) | — |
+| `WindowUpdatePayload` | Fixed 8 B: `u32 stream_id || u32 credit_delta` | — |
+| `ResumePayload` | Fixed 16 B: `u64 job_id || u64 byte_offset` | — |
+| `SlabDescriptor` | Fixed 40 B: `u64 length || hash32 blake3` | — |
 
 ### 2.4 Multimodal `MediaType` Registry (`u16`)
 
@@ -159,34 +165,36 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 ## 4. Cryptography, Capability Tokens & Human-in-the-Loop Approval
 
 ### 4.1 Noise E2EE Profile
-- **Patterns:** `Noise_IK_25519_ChaChaPoly_BLAKE3` (known responder static key, 1-RTT) and `Noise_XX_25519_ChaChaPoly_BLAKE3` (first-contact mutual auth, 1.5-RTT).
-- **Transport Nonce (96-bit):** `[epoch_le (4B) || seq_le (8B)]`.
+- **Patterns:** `Noise_IK_25519_ChaChaPoly_BLAKE3` (known responder static key, 1-RTT) and `Noise_XX_25519_ChaChaPoly_BLAKE3` (first-contact mutual auth, 1.5-RTT). Key derivation uses BLAKE3 keyed-mode KDF (`blake3::keyed_hash`) with domain separation for `HKDF` and `REKEY`.
+- **Transport Nonce (96-bit):** `[epoch_le (4B) || seq_le (8B)]`. Both TX and RX **MUST** enforce strictly monotonic `(epoch, seq)` ordering to prevent ChaCha20-Poly1305 nonce reuse or replay.
 - **Associated Data (AD):** Exact 28-byte wire header prefix `bytes[0..28]`. Any mutation of header fields (`opcode`, `flags`, `lane`, `stream_id`, `payload_len`, `seq`, `epoch`) **MUST** fail AEAD verification with `CryptoError(14)`.
+- **0-RTT Anti-Replay:** Servers accepting QUIC TLS 1.3 0-RTT early data **MUST** maintain a bounded `NoiseIkStrikeRegister` over the 32-byte initiator ephemeral public key in `Opcode::Hello` and reject duplicates with `ReplayDetected(15)`.
 - **Rekeying:** Both peers deterministically execute Noise `REKEY(k)` every `2^20` frames (default) or 1 hour.
 
-### 4.2 Ed25519 Attenuated Capability Token (`zep-cap`)
+### 4.2 Ed25519 Attenuated Capability Token (`zep-cap`) & `ZPOP` Proof-of-Possession
 - Binary magic: `ZCAP`, version `0x01`.
 - Root token signed by trusted root authority Ed25519 key over `("ZEP-CAP-V1-ROOT" || token_id || issuer || subject || scope)`.
 - Offline attenuation blocks signed by the current holder's Ed25519 key over `("ZEP-CAP-V1-ATTEN" || prev_sig || next_subject || narrowed_scope)`.
-- Verifiers **MUST** enforce monotonic narrowing across every hop: `cap_ids` subset, canonical boundary-aware `path_prefixes` subset (rejecting `..` and NUL bytes), `max_timeout_ms <= parent`, `max_rate_per_sec <= parent`, `expires_at_unix <= parent`, and `parent.delegatable == true`.
+- **Proof-of-Possession (`Opcode::Auth`):** Clients **MUST** wrap the `ZCAP` token in a `ZPOP` envelope (`"ZPOP" || u32_le token_len || token_bytes || sig[64]`), where `sig` is the holder's strict Ed25519 signature over `("ZEP-AUTH-POP-V1" || handshake_hash[32] || token_id_le[16])`. This cryptographically binds the capability token to the active Noise session and prevents stolen bearer-token replay.
+- Verifiers **MUST** use strict Ed25519 verification (rejecting weak/small-subgroup public keys and non-canonical signatures) and enforce monotonic narrowing across every hop: `cap_ids` subset, canonical cross-platform (POSIX + Windows) boundary-aware `path_prefixes` subset (rejecting `..`, NUL, `:`, and Windows reserved device names), `max_timeout_ms <= parent`, `max_rate_per_sec <= parent`, `expires_at_unix <= parent`, and `parent.delegatable == true`.
 
 ### 4.3 BLAKE3 Schema Pinning
 - Every `EXEC` and `EXEC_DAG` step carries `schema_blake3: [u8; 32]`.
 - Servers **MUST** compare `schema_blake3` against the registered capability's `BLAKE3(canonical_schema)` in constant time and reject mismatches with `SchemaDrift(9)`.
 
-### 4.4 Cryptographic Human-in-the-Loop Approval
-- Sensitive capabilities emit `APPROVAL_REQ(approval_id, cap_id, args_blake3, summary)`.
-- The trusted owner signs `("ZEP-APPROVAL-V1" || approval_id_le || cap_id_le || args_blake3 || approved_u8 || expires_at_unix_le)` with Ed25519 and replies with 113-byte `APPROVAL_RESP`.
-- Workers **MUST** reject approvals with mismatched `args_blake3`, untrusted `approver_pubkey`, expired `expires_at_unix`, or invalid signature with `ApprovalDenied(20)`.
+### 4.4 Cryptographic Human-in-the-Loop Approval (`ZEP-APPROVAL-V2`)
+- Sensitive capabilities emit `APPROVAL_REQ(approval_id, cap_id, args_blake3, summary)` using a CSPRNG `approval_id` and hashing the **post-`$PREV`-expanded** argument bytes.
+- The trusted owner signs `("ZEP-APPROVAL-V2" || u32_le server_id.len || server_id || handshake_hash[32] || approval_id_le || cap_id_le || args_blake3 || blake3(summary) || approved_u8 || expires_at_unix_le)` with Ed25519 and replies with 113-byte `APPROVAL_RESP`.
+- Workers **MUST** track consumed `approval_id` values per session (single-use) and reject approvals with mismatched `args_blake3`, `summary`, `server_id`, `handshake_hash`, untrusted `approver_pubkey`, expired `expires_at_unix`, or invalid signature with `ApprovalDenied(20)` (or `ReplayDetected(15)` on reuse).
 
 ---
 
 ## 5. Discovery, Federation & Transport Bindings
 
 ### 5.1 Standard Discovery
-- **Remote (`GET /.well-known/zep.json`):** Publishes `zep_version`, `wire_version`, `codecs`, `server_id`, `noise_static_pubkey`, `root_authority_pubkey`, `transports[]`, optional `auth.token_exchange_url`, and `capabilities_digest_blake3`.
-- **Local (`$XDG_RUNTIME_DIR/zep/services.d/<name>.json`):** `0600` per-user descriptors automatically registered by `zepd` on startup and removed on clean shutdown.
-- **Zero-Trust Token Exchange (`POST /zep/token`):** Exchanges an owner grant or OAuth 2.1 credential for a short-lived, scope-attenuated Ed25519 `zep-cap` token bound to `subject_pubkey_hex`.
+- **Remote (`GET /.well-known/zep.json`):** Publishes `zep_version`, `wire_version`, `codecs`, `server_id`, `noise_static_pubkey`, `root_authority_pubkey`, `transports[]`, optional `auth.token_exchange_url`, `capabilities_digest_blake3`, and a detached Ed25519 `signature_hex` signed by `root_authority_pubkey` over domain `"ZEP-MANIFEST-V1"` binding all manifest fields.
+- **Local (`$XDG_RUNTIME_DIR/zep/services.d/<name>.json`):** `0600` per-user descriptors written atomically in a `0700` user-scoped directory (refusing symlinks), automatically registered by `zepd` on startup and removed on clean shutdown.
+- **Zero-Trust Token Exchange (`POST /zep/token`):** Loopback-only by default (explicit opt-in for remote peers), brute-force rate-limited, exchanging an owner grant or OAuth 2.1 credential for a short-lived, scope-attenuated, non-delegatable Ed25519 `zep-cap` token bound to `subject_pubkey_hex` and confined to the daemon's sandbox root.
 
 ### 5.2 Transport Bindings
 

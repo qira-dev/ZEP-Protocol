@@ -8,6 +8,18 @@ use zep_wire::ErrorCode;
 
 const WAL_MAGIC: [u8; 4] = *b"ZWAL";
 const WAL_HEADER_LEN: u64 = 32; // magic(4) + cap_id(4) + idempotency_key(16) + status(4) + completed(4)
+pub const MAX_WAL_JOBS: usize = 4096;
+pub const MAX_WAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 #[derive(Debug, Clone)]
 pub struct JobMeta {
@@ -62,6 +74,9 @@ impl JobWal {
             let Ok(job_id) = rest.parse::<u64>() else {
                 continue;
             };
+            // Always reserve max_id BEFORE header validation so a truncated/corrupt `job_N.wal`
+            // never collides with `next_job_id` on subsequent create_or_dedup calls.
+            max_id = max_id.max(job_id);
             let path = entry.path();
             let Ok(mut f) = File::open(&path) else {
                 continue;
@@ -84,7 +99,6 @@ impl JobWal {
             let completed = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) != 0;
             let total_bytes = meta_fs.len() - WAL_HEADER_LEN;
 
-            max_id = max_id.max(job_id);
             idempotency_index.insert(idempotency_key, job_id);
             jobs.insert(
                 job_id,
@@ -101,7 +115,7 @@ impl JobWal {
 
         Ok(Self {
             dir,
-            next_job_id: max_id + 1,
+            next_job_id: max_id.saturating_add(1),
             jobs,
             idempotency_index,
         })
@@ -121,9 +135,14 @@ impl JobWal {
         if let Some(&existing) = self.idempotency_index.get(&idempotency_key) {
             return Ok((existing, true));
         }
+        if self.jobs.len() >= MAX_WAL_JOBS {
+            return Err(io::Error::other("wal job capacity reached"));
+        }
+        if self.next_job_id == u64::MAX {
+            return Err(io::Error::other("wal job_id space exhausted"));
+        }
 
         let job_id = self.next_job_id;
-        self.next_job_id += 1;
 
         let mut hdr = [0u8; WAL_HEADER_LEN as usize];
         hdr[0..4].copy_from_slice(&WAL_MAGIC);
@@ -136,8 +155,10 @@ impl JobWal {
             .write(true)
             .open(self.job_path(job_id))?;
         f.write_all(&hdr)?;
-        f.flush()?;
+        f.sync_all()?;
+        sync_dir(&self.dir);
 
+        self.next_job_id = job_id.saturating_add(1);
         self.idempotency_index.insert(idempotency_key, job_id);
         self.jobs.insert(
             job_id,
@@ -156,13 +177,20 @@ impl JobWal {
     /// Appends output bytes to the job's WAL file and returns the new total byte offset.
     pub fn append_output(&mut self, job_id: u64, chunk: &[u8]) -> Result<u64, ErrorCode> {
         let meta = self.jobs.get_mut(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        let new_total = meta
+            .total_bytes
+            .checked_add(chunk.len() as u64)
+            .ok_or(ErrorCode::PayloadTooLarge)?;
+        if new_total > MAX_WAL_FILE_BYTES {
+            return Err(ErrorCode::PayloadTooLarge);
+        }
         let mut f = OpenOptions::new()
             .append(true)
             .open(self.dir.join(format!("job_{job_id}.wal")))
             .map_err(|_| ErrorCode::ExecFailed)?;
         f.write_all(chunk).map_err(|_| ErrorCode::ExecFailed)?;
-        f.flush().map_err(|_| ErrorCode::ExecFailed)?;
-        meta.total_bytes += chunk.len() as u64;
+        f.sync_data().map_err(|_| ErrorCode::ExecFailed)?;
+        meta.total_bytes = new_total;
         Ok(meta.total_bytes)
     }
 
@@ -179,7 +207,7 @@ impl JobWal {
             .map_err(|_| ErrorCode::ExecFailed)?;
         f.write_all(&1u32.to_le_bytes())
             .map_err(|_| ErrorCode::ExecFailed)?;
-        f.flush().map_err(|_| ErrorCode::ExecFailed)?;
+        f.sync_all().map_err(|_| ErrorCode::ExecFailed)?;
         meta.completed = true;
         meta.exit_status = exit_status;
         Ok(())
@@ -197,20 +225,24 @@ impl JobWal {
         max_bytes: usize,
     ) -> Result<ResumeChunk, ErrorCode> {
         let meta = self.jobs.get(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        if byte_offset > meta.total_bytes {
+            return Err(ErrorCode::DecodeError);
+        }
         let mut f = File::open(self.job_path(job_id)).map_err(|_| ErrorCode::JobNotFound)?;
-        let clamped_off = byte_offset.min(meta.total_bytes);
-        let avail = (meta.total_bytes - clamped_off) as usize;
-        let to_read = avail.min(max_bytes);
+        let avail = (meta.total_bytes - byte_offset) as usize;
+        let to_read = avail
+            .min(max_bytes)
+            .min(zep_wire::MAX_FRAME_PAYLOAD as usize);
         let mut data = vec![0u8; to_read];
         if to_read > 0 {
-            f.seek(SeekFrom::Start(WAL_HEADER_LEN + clamped_off))
+            f.seek(SeekFrom::Start(WAL_HEADER_LEN + byte_offset))
                 .map_err(|_| ErrorCode::ExecFailed)?;
             f.read_exact(&mut data).map_err(|_| ErrorCode::ExecFailed)?;
         }
         Ok(ResumeChunk {
             job_id,
-            offset: clamped_off,
-            next_offset: clamped_off + to_read as u64,
+            offset: byte_offset,
+            next_offset: byte_offset + to_read as u64,
             completed: meta.completed,
             exit_status: meta.exit_status,
             data,
@@ -249,6 +281,28 @@ mod tests {
         assert_eq!(chunk.next_offset, 23);
         assert!(chunk.completed);
         assert_eq!(chunk.exit_status, 0);
+
+        // Out-of-bounds offset must fail explicitly instead of silently clamping.
+        assert_eq!(
+            wal2.read_from_offset(1, 9999, 1024),
+            Err(ErrorCode::DecodeError)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn audit_regression_corrupt_wal_does_not_collide_next_job_id() {
+        let tmp = std::env::temp_dir().join(format!("zep_wal_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Plant a truncated/corrupt job_1.wal
+        fs::write(tmp.join("job_1.wal"), b"PARTIAL").unwrap();
+
+        let mut wal = JobWal::open(&tmp).unwrap();
+        let (job_id, dup) = wal.create_or_dedup(0x1234, 1).unwrap();
+        assert!(!dup);
+        assert_eq!(job_id, 2, "must advance past corrupt job_1.wal");
 
         let _ = fs::remove_dir_all(&tmp);
     }

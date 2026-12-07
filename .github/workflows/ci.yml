@@ -68,8 +68,8 @@ jobs:
       - name: Verify TypeScript / Node.js SDK
         run: node --test sdks/typescript/test/sdk.test.mjs
 
-      - name: Verify C11 libzep FFI Smoke Test (Linux)
+      - name: Verify C11 libzep FFI Smoke Test with ASAN+UBSAN (Linux)
         if: runner.os == 'Linux'
         run: |
-          gcc -std=c11 -Wall -Wextra -Werror -I crates/zep-ffi/include crates/zep-ffi/examples/smoke.c -L target/release -lzep -Wl,-rpath,'$ORIGIN' -o target/release/zep_c_smoke
-          ./target/release/zep_c_smoke
+          gcc -std=c11 -Wall -Wextra -Werror -DNDEBUG -fsanitize=address,undefined -I crates/zep-ffi/include crates/zep-ffi/examples/smoke.c -L target/release -lzep -Wl,-rpath,'$ORIGIN' -o target/release/zep_c_smoke
+          LSAN_OPTIONS=detect_leaks=0 ./target/release/zep_c_smoke

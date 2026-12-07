@@ -17,11 +17,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const MAX_CONCURRENT_JOBS: usize = 5;
+pub const MAX_RETAINED_JOBS: usize = 128;
 pub const DEFAULT_JOB_TIMEOUT_SEC: u64 = 3600;
 pub const MAX_JOB_TIMEOUT_SEC: u64 = 21_600; // 6 hours
 pub const MAX_JOB_LOG_BYTES: usize = 2 * 1024 * 1024; // 2 MiB rolling output buffer
 pub const DEFAULT_TAIL_BYTES: usize = 20_000;
 pub const MAX_TAIL_BYTES: usize = 200_000;
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobStatus {
@@ -101,6 +106,7 @@ impl LogBuffer {
 
 struct JobEntry {
     id: String,
+    owner: String,
     pid: u32,
     command: String,
     started_at: Instant,
@@ -113,9 +119,14 @@ struct JobEntry {
     logs: Mutex<LogBuffer>,
 }
 
+struct JobsState {
+    jobs: HashMap<String, Arc<JobEntry>>,
+    order: Vec<String>,
+    reserved_slots: usize,
+}
+
 pub struct JobManager {
-    jobs: Mutex<HashMap<String, Arc<JobEntry>>>,
-    order: Mutex<Vec<String>>,
+    state: Mutex<JobsState>,
     seq: AtomicU64,
 }
 
@@ -128,32 +139,57 @@ impl Default for JobManager {
 impl JobManager {
     pub fn new() -> Self {
         Self {
-            jobs: Mutex::new(HashMap::new()),
-            order: Mutex::new(Vec::new()),
+            state: Mutex::new(JobsState {
+                jobs: HashMap::new(),
+                order: Vec::new(),
+                reserved_slots: 0,
+            }),
             seq: AtomicU64::new(1),
         }
     }
 
     pub fn start(&self, cmd: &str, cwd: &Path, timeout_sec: Option<u64>) -> Result<String, String> {
+        self.start_for_owner("local", cmd, cwd, timeout_sec)
+    }
+
+    pub fn start_for_owner(
+        &self,
+        owner: &str,
+        cmd: &str,
+        cwd: &Path,
+        timeout_sec: Option<u64>,
+    ) -> Result<String, String> {
         let clean = check_command(cmd)?;
         let timeout_s = timeout_sec
             .unwrap_or(DEFAULT_JOB_TIMEOUT_SEC)
             .clamp(1, MAX_JOB_TIMEOUT_SEC);
 
+        // Atomically check running + reserved slots and reserve a slot before spawning.
         {
-            let map = self.jobs.lock().unwrap();
-            let running = map
+            let mut st = lock_unpoison(&self.state);
+            let running = st
+                .jobs
                 .values()
-                .filter(|j| j.status.lock().unwrap().is_running())
+                .filter(|j| lock_unpoison(&j.status).is_running())
                 .count();
-            if running >= MAX_CONCURRENT_JOBS {
+            if running + st.reserved_slots >= MAX_CONCURRENT_JOBS {
                 return Err(format!(
                     "JOB_LIMIT_REACHED: max {MAX_CONCURRENT_JOBS} concurrent jobs active"
                 ));
             }
+            st.reserved_slots += 1;
         }
 
-        let mut child = spawn_shell_child(&clean, cwd, true)?;
+        let child_res = spawn_shell_child(&clean, cwd, true);
+        let mut child = match child_res {
+            Ok(c) => c,
+            Err(e) => {
+                let mut st = lock_unpoison(&self.state);
+                st.reserved_slots = st.reserved_slots.saturating_sub(1);
+                return Err(e);
+            }
+        };
+
         let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -164,6 +200,7 @@ impl JobManager {
 
         let entry = Arc::new(JobEntry {
             id: id.clone(),
+            owner: owner.to_owned(),
             pid,
             command: truncate_utf8(&clean, 240),
             started_at: Instant::now(),
@@ -184,7 +221,7 @@ impl JobManager {
                     if n == 0 {
                         break;
                     }
-                    e.logs.lock().unwrap().append(&buf[..n]);
+                    lock_unpoison(&e.logs).append(&buf[..n]);
                 }
             });
         }
@@ -196,9 +233,31 @@ impl JobManager {
                     if n == 0 {
                         break;
                     }
-                    e.logs.lock().unwrap().append(&buf[..n]);
+                    lock_unpoison(&e.logs).append(&buf[..n]);
                 }
             });
+        }
+
+        // Insert entry and release reservation atomically; evict oldest completed jobs if over cap.
+        {
+            let mut st = lock_unpoison(&self.state);
+            st.reserved_slots = st.reserved_slots.saturating_sub(1);
+            st.jobs.insert(id.clone(), Arc::clone(&entry));
+            st.order.push(id.clone());
+
+            while st.jobs.len() > MAX_RETAINED_JOBS {
+                let evict_pos = st.order.iter().position(|jid| {
+                    st.jobs
+                        .get(jid)
+                        .is_some_and(|j| !lock_unpoison(&j.status).is_running())
+                });
+                if let Some(idx) = evict_pos {
+                    let old_id = st.order.remove(idx);
+                    st.jobs.remove(&old_id);
+                } else {
+                    break;
+                }
+            }
         }
 
         // Watcher thread enforces timeout and captures exit status cleanly.
@@ -215,8 +274,8 @@ impl JobManager {
                         } else {
                             JobStatus::Exited(st.code().unwrap_or(-1))
                         };
-                        *watcher_entry.status.lock().unwrap() = final_st;
-                        *watcher_entry.stdin.lock().unwrap() = None;
+                        *lock_unpoison(&watcher_entry.status) = final_st;
+                        *lock_unpoison(&watcher_entry.stdin) = None;
                         break;
                     }
                     Ok(None) => {
@@ -225,23 +284,20 @@ impl JobManager {
                             kill_process_group(pid);
                             let _ = child.kill();
                             let _ = child.wait();
-                            *watcher_entry.status.lock().unwrap() = JobStatus::TimedOut;
-                            *watcher_entry.stdin.lock().unwrap() = None;
+                            *lock_unpoison(&watcher_entry.status) = JobStatus::TimedOut;
+                            *lock_unpoison(&watcher_entry.stdin) = None;
                             break;
                         }
                         thread::sleep(Duration::from_millis(25));
                     }
                     Err(_) => {
-                        *watcher_entry.status.lock().unwrap() = JobStatus::Exited(-1);
-                        *watcher_entry.stdin.lock().unwrap() = None;
+                        *lock_unpoison(&watcher_entry.status) = JobStatus::Exited(-1);
+                        *lock_unpoison(&watcher_entry.stdin) = None;
                         break;
                     }
                 }
             }
         });
-
-        self.jobs.lock().unwrap().insert(id.clone(), entry);
-        self.order.lock().unwrap().push(id.clone());
 
         Ok(format!(
             "STARTED id={id} pid={pid} timeout_sec={timeout_s} cmd={}",
@@ -250,22 +306,29 @@ impl JobManager {
     }
 
     pub fn status(&self, id: &str) -> Result<String, String> {
-        let map = self.jobs.lock().unwrap();
+        self.status_for_owner("local", id)
+    }
+
+    pub fn status_for_owner(&self, owner: &str, id: &str) -> Result<String, String> {
+        let st = lock_unpoison(&self.state);
         if id.trim().is_empty() {
-            let order = self.order.lock().unwrap();
-            if order.is_empty() {
-                return Ok("(no jobs)".to_owned());
-            }
             let mut lines = Vec::new();
-            for jid in order.iter() {
-                if let Some(j) = map.get(jid) {
-                    lines.push(format_job_line(j));
+            for jid in st.order.iter() {
+                if let Some(j) = st.jobs.get(jid) {
+                    if j.owner == owner {
+                        lines.push(format_job_line(j));
+                    }
                 }
+            }
+            if lines.is_empty() {
+                return Ok("(no jobs)".to_owned());
             }
             return Ok(lines.join("\n"));
         }
-        let j = map
+        let j = st
+            .jobs
             .get(id.trim())
+            .filter(|j| j.owner == owner)
             .ok_or_else(|| format!("JOB_NOT_FOUND: {}", id.trim()))?;
         Ok(format_job_line(j))
     }
@@ -276,16 +339,28 @@ impl JobManager {
         tail_bytes: Option<u64>,
         offset: Option<u64>,
     ) -> Result<String, String> {
+        self.logs_for_owner("local", id, tail_bytes, offset)
+    }
+
+    pub fn logs_for_owner(
+        &self,
+        owner: &str,
+        id: &str,
+        tail_bytes: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<String, String> {
         let j = {
-            let map = self.jobs.lock().unwrap();
-            map.get(id.trim())
+            let st = lock_unpoison(&self.state);
+            st.jobs
+                .get(id.trim())
+                .filter(|j| j.owner == owner)
                 .cloned()
                 .ok_or_else(|| format!("JOB_NOT_FOUND: {}", id.trim()))?
         };
         let limit =
             (tail_bytes.unwrap_or(DEFAULT_TAIL_BYTES as u64) as usize).clamp(1, MAX_TAIL_BYTES);
-        let (base, next_off, text) = j.logs.lock().unwrap().read_slice(offset, limit);
-        let st = j.status.lock().unwrap().as_str();
+        let (base, next_off, text) = lock_unpoison(&j.logs).read_slice(offset, limit);
+        let st = lock_unpoison(&j.status).as_str();
         Ok(format!(
             "[job={} status={} base_offset={} next_offset={}]\n{}",
             j.id, st, base, next_off, text
@@ -293,19 +368,31 @@ impl JobManager {
     }
 
     pub fn input(&self, id: &str, data: &str, close_stdin: bool) -> Result<String, String> {
+        self.input_for_owner("local", id, data, close_stdin)
+    }
+
+    pub fn input_for_owner(
+        &self,
+        owner: &str,
+        id: &str,
+        data: &str,
+        close_stdin: bool,
+    ) -> Result<String, String> {
         let j = {
-            let map = self.jobs.lock().unwrap();
-            map.get(id.trim())
+            let st = lock_unpoison(&self.state);
+            st.jobs
+                .get(id.trim())
+                .filter(|j| j.owner == owner)
                 .cloned()
                 .ok_or_else(|| format!("JOB_NOT_FOUND: {}", id.trim()))?
         };
-        if !j.status.lock().unwrap().is_running() {
+        if !lock_unpoison(&j.status).is_running() {
             return Err(format!("JOB_NOT_RUNNING: {}", j.id));
         }
 
         // Rolling tail guard catches split payloads like "su" + "do id" across calls.
         {
-            let mut tail = j.stdin_tail.lock().unwrap();
+            let mut tail = lock_unpoison(&j.stdin_tail);
             let mut combined = tail.clone();
             combined.push_str(data);
             check_stdin_input(data, &combined)?;
@@ -318,7 +405,7 @@ impl JobManager {
             *tail = combined[keep..].to_owned();
         }
 
-        let mut guard = j.stdin.lock().unwrap();
+        let mut guard = lock_unpoison(&j.stdin);
         if !data.is_empty() {
             let Some(ref mut sin) = *guard else {
                 return Err(format!("STDIN_CLOSED: {}", j.id));
@@ -338,44 +425,67 @@ impl JobManager {
     }
 
     pub fn kill(&self, id: &str) -> Result<String, String> {
+        self.kill_for_owner("local", id)
+    }
+
+    pub fn kill_for_owner(&self, owner: &str, id: &str) -> Result<String, String> {
         let j = {
-            let map = self.jobs.lock().unwrap();
-            map.get(id.trim())
+            let st = lock_unpoison(&self.state);
+            st.jobs
+                .get(id.trim())
+                .filter(|j| j.owner == owner)
                 .cloned()
                 .ok_or_else(|| format!("JOB_NOT_FOUND: {}", id.trim()))?
         };
         j.killed_flag.store(true, Ordering::Release);
-        *j.stdin.lock().unwrap() = None;
+        *lock_unpoison(&j.stdin) = None;
         kill_process_group(j.pid);
         // Wait briefly for watcher thread to reap the process group.
         for _ in 0..40 {
-            if !j.status.lock().unwrap().is_running() {
+            if !lock_unpoison(&j.status).is_running() {
                 break;
             }
             thread::sleep(Duration::from_millis(15));
         }
-        let st = j.status.lock().unwrap().as_str();
+        let st = lock_unpoison(&j.status).as_str();
         Ok(format!("KILLED id={} pid={} status={st}", j.id, j.pid))
+    }
+
+    /// Terminates all running jobs belonging to `owner` (used on `Opcode::Cancel` / disconnect).
+    pub fn kill_all_for_owner(&self, owner: &str) -> usize {
+        let targets: Vec<Arc<JobEntry>> = {
+            let st = lock_unpoison(&self.state);
+            st.jobs
+                .values()
+                .filter(|j| j.owner == owner && lock_unpoison(&j.status).is_running())
+                .cloned()
+                .collect()
+        };
+        for j in &targets {
+            j.killed_flag.store(true, Ordering::Release);
+            *lock_unpoison(&j.stdin) = None;
+            kill_process_group(j.pid);
+        }
+        targets.len()
     }
 }
 
 impl Drop for JobManager {
     fn drop(&mut self) {
-        if let Ok(map) = self.jobs.lock() {
-            for j in map.values() {
-                if j.status.lock().map(|s| s.is_running()).unwrap_or(false) {
-                    j.killed_flag.store(true, Ordering::Release);
-                    kill_process_group(j.pid);
-                }
+        let st = lock_unpoison(&self.state);
+        for j in st.jobs.values() {
+            if lock_unpoison(&j.status).is_running() {
+                j.killed_flag.store(true, Ordering::Release);
+                kill_process_group(j.pid);
             }
         }
     }
 }
 
 fn format_job_line(j: &JobEntry) -> String {
-    let st = j.status.lock().unwrap().as_str();
+    let st = lock_unpoison(&j.status).as_str();
     let elapsed = j.started_at.elapsed().as_secs();
-    let total = j.logs.lock().unwrap().total_bytes();
+    let total = lock_unpoison(&j.logs).total_bytes();
     format!(
         "id={} pid={} status={} elapsed={}s timeout={}s output_bytes={} cmd={}",
         j.id, j.pid, st, elapsed, j.timeout_sec, total, j.command

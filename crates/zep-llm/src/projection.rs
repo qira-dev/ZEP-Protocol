@@ -191,129 +191,214 @@ impl ProviderProjection {
         ]
     }
 
-    /// Formats a typed multimodal ZEP [`TypedResultPayload`] straight into the provider's native
-    /// tool-result message (supporting raw PNG/JPEG/WebP/PDF/WAV pass-through without dumping
-    /// binary bytes into text strings).
+    /// Formats one or more tool results from a single assistant turn into provider-compliant
+    /// message(s):
+    /// - **Anthropic**: batches ALL `tool_result` blocks into ONE `role: "user"` message, and
+    ///   whitelists `image` (`png`/`jpeg`/`webp`) and `document` (`application/pdf`).
+    /// - **Gemini**: batches ALL `functionResponse` + `inlineData` parts into ONE `role: "user"` turn.
+    /// - **OpenAI**: emits ONE `role: "tool"` message per call with string `content` (no `"name"`,
+    ///   no `image_url` inside `role: "tool"`), followed by ONE `role: "user"` message carrying
+    ///   any multimodal `image_url` blocks.
+    pub fn format_tool_results(
+        provider: LlmProvider,
+        results: &[(&str, &str, &TypedResultPayload)],
+    ) -> Vec<Value> {
+        match provider {
+            LlmProvider::Gemini => {
+                let mut parts = Vec::new();
+                for &(call_id, tool_name, result) in results {
+                    let (combined_text, binary_parts) = split_typed_parts(result);
+                    let _ = call_id;
+                    parts.push(json!({
+                        "functionResponse": {
+                            "name": tool_name,
+                            "response": {
+                                "status": result.status,
+                                "output": combined_text,
+                                "attachments": binary_parts.len()
+                            }
+                        }
+                    }));
+                    for (mt, bytes) in binary_parts {
+                        parts.push(json!({
+                            "inlineData": {
+                                "mimeType": mt.mime_str(),
+                                "data": B64.encode(bytes)
+                            }
+                        }));
+                    }
+                }
+                vec![json!({ "role": "user", "parts": parts })]
+            }
+            LlmProvider::Anthropic => {
+                let mut blocks = Vec::new();
+                for &(call_id, _tool_name, result) in results {
+                    let (combined_text, binary_parts) = split_typed_parts(result);
+                    let mut content = Vec::new();
+                    if !combined_text.is_empty() || binary_parts.is_empty() {
+                        content.push(json!({ "type": "text", "text": combined_text }));
+                    }
+                    for (mt, bytes) in binary_parts {
+                        match mt {
+                            MediaType::ImagePng | MediaType::ImageJpeg | MediaType::ImageWebp => {
+                                content.push(json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mt.mime_str(),
+                                        "data": B64.encode(bytes)
+                                    }
+                                }));
+                            }
+                            MediaType::Pdf => {
+                                content.push(json!({
+                                    "type": "document",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mt.mime_str(),
+                                        "data": B64.encode(bytes)
+                                    }
+                                }));
+                            }
+                            other => {
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": format!(
+                                        "[binary attachment omitted for Anthropic Messages API: {}, {} bytes]",
+                                        other.mime_str(),
+                                        bytes.len()
+                                    )
+                                }));
+                            }
+                        }
+                    }
+                    blocks.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "is_error": result.status != 0,
+                        "content": content
+                    }));
+                }
+                vec![json!({ "role": "user", "content": blocks })]
+            }
+            LlmProvider::OpenAi => {
+                let mut msgs = Vec::with_capacity(results.len() + 1);
+                let mut follow_up_images = Vec::new();
+                for &(call_id, tool_name, result) in results {
+                    let (combined_text, binary_parts) = split_typed_parts(result);
+                    let mut note = combined_text;
+                    for (mt, bytes) in binary_parts {
+                        match mt {
+                            MediaType::ImagePng | MediaType::ImageJpeg | MediaType::ImageWebp => {
+                                let data_uri =
+                                    format!("data:{};base64,{}", mt.mime_str(), B64.encode(bytes));
+                                follow_up_images.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": data_uri }
+                                }));
+                                if !note.is_empty() {
+                                    note.push('\n');
+                                }
+                                note.push_str(&format!(
+                                    "[attached {} ({} bytes) from {tool_name} in next user message]",
+                                    mt.mime_str(),
+                                    bytes.len()
+                                ));
+                            }
+                            other => {
+                                if !note.is_empty() {
+                                    note.push('\n');
+                                }
+                                note.push_str(&format!(
+                                    "[binary attachment: {}, {} bytes]",
+                                    other.mime_str(),
+                                    bytes.len()
+                                ));
+                            }
+                        }
+                    }
+                    msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": note
+                    }));
+                }
+                if !follow_up_images.is_empty() {
+                    let mut user_content = vec![json!({
+                        "type": "text",
+                        "text": "Multimodal image attachments returned by the previous tool call(s):"
+                    })];
+                    user_content.extend(follow_up_images);
+                    msgs.push(json!({
+                        "role": "user",
+                        "content": user_content
+                    }));
+                }
+                msgs
+            }
+        }
+    }
+
+    /// Formats a single typed multimodal ZEP [`TypedResultPayload`] into the primary tool-result
+    /// message for `provider`. Prefer [`Self::format_tool_results`] when a turn has multiple calls.
     pub fn format_tool_result(
         provider: LlmProvider,
         call_id: &str,
         tool_name: &str,
         result: &TypedResultPayload,
     ) -> Value {
-        let mut text_segments = Vec::new();
-        let mut binary_parts: Vec<(MediaType, &[u8])> = Vec::new();
-
-        for part in &result.parts {
-            match part.media_type {
-                MediaType::Utf8Text | MediaType::Json | MediaType::MarkdownSkill => {
-                    text_segments.push(String::from_utf8_lossy(&part.data).into_owned());
-                }
-                mt => {
-                    binary_parts.push((mt, &part.data));
-                }
-            }
-        }
-        let combined_text = text_segments.join("\n");
-
-        match provider {
-            LlmProvider::Gemini => {
-                let mut parts = vec![json!({
-                    "functionResponse": {
-                        "name": tool_name,
-                        "response": {
-                            "status": result.status,
-                            "output": combined_text,
-                            "attachments": binary_parts.len()
-                        }
-                    }
-                })];
-                for (mt, bytes) in binary_parts {
-                    parts.push(json!({
-                        "inlineData": {
-                            "mimeType": mt.mime_str(),
-                            "data": B64.encode(bytes)
-                        }
-                    }));
-                }
-                json!({ "role": "user", "parts": parts })
-            }
-            LlmProvider::Anthropic => {
-                let mut content = Vec::new();
-                if !combined_text.is_empty() || binary_parts.is_empty() {
-                    content.push(json!({ "type": "text", "text": combined_text }));
-                }
-                for (mt, bytes) in binary_parts {
-                    let block_type = match mt {
-                        MediaType::ImagePng | MediaType::ImageJpeg | MediaType::ImageWebp => {
-                            "image"
-                        }
-                        MediaType::Pdf => "document",
-                        _ => "document",
-                    };
-                    content.push(json!({
-                        "type": block_type,
-                        "source": {
-                            "type": "base64",
-                            "media_type": mt.mime_str(),
-                            "data": B64.encode(bytes)
-                        }
-                    }));
-                }
-                json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "is_error": result.status != 0,
-                        "content": content
-                    }]
-                })
-            }
-            LlmProvider::OpenAi => {
-                if binary_parts.is_empty() {
-                    json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": combined_text
-                    })
-                } else {
-                    let mut content = Vec::new();
-                    if !combined_text.is_empty() {
-                        content.push(json!({ "type": "text", "text": combined_text }));
-                    }
-                    for (mt, bytes) in binary_parts {
-                        let data_uri =
-                            format!("data:{};base64,{}", mt.mime_str(), B64.encode(bytes));
-                        content.push(json!({
-                            "type": "image_url",
-                            "image_url": { "url": data_uri }
-                        }));
-                    }
-                    json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool_name,
-                        "content": content
-                    })
-                }
-            }
-        }
+        Self::format_tool_results(provider, &[(call_id, tool_name, result)])
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Null)
     }
 }
 
-/// Gemini's JSON Schema subset rejects empty `properties: {}` on some API versions unless omitted
-/// or populated; normalize cleanly while preserving required/property types.
-fn normalize_gemini_schema(schema: &Value) -> Value {
-    let mut out = schema.clone();
-    if let Some(obj) = out.as_object_mut() {
-        if obj
-            .get("properties")
-            .and_then(Value::as_object)
-            .is_some_and(|p| p.is_empty())
-        {
-            obj.remove("properties");
+fn split_typed_parts(result: &TypedResultPayload) -> (String, Vec<(MediaType, &[u8])>) {
+    let mut text_segments = Vec::new();
+    let mut binary_parts: Vec<(MediaType, &[u8])> = Vec::new();
+
+    for part in &result.parts {
+        match part.media_type {
+            MediaType::Utf8Text | MediaType::Json | MediaType::MarkdownSkill => {
+                text_segments.push(String::from_utf8_lossy(&part.data).into_owned());
+            }
+            mt => {
+                binary_parts.push((mt, &part.data));
+            }
         }
     }
-    out
+    (text_segments.join("\n"), binary_parts)
+}
+
+/// Gemini's JSON Schema subset rejects empty `properties: {}` and unsupported keywords like
+/// `additionalProperties`, `$schema`, and `default`; normalize recursively across nested objects/items.
+fn normalize_gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(k.as_str(), "additionalProperties" | "$schema" | "default") {
+                    continue;
+                }
+                if k == "properties" {
+                    if let Value::Object(props) = v {
+                        if props.is_empty() {
+                            continue;
+                        }
+                        let mut norm_props = serde_json::Map::new();
+                        for (pk, pv) in props {
+                            norm_props.insert(pk.clone(), normalize_gemini_schema(pv));
+                        }
+                        out.insert(k.clone(), Value::Object(norm_props));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), normalize_gemini_schema(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(normalize_gemini_schema).collect()),
+        other => other.clone(),
+    }
 }

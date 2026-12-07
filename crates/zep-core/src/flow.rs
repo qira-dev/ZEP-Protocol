@@ -5,6 +5,8 @@ use zep_wire::{ErrorCode, Lane, WindowUpdatePayload};
 
 pub const DEFAULT_CONN_WINDOW: u32 = 8 * 1024 * 1024; // 8 MiB
 pub const DEFAULT_STREAM_WINDOW: u32 = 1024 * 1024; // 1 MiB
+pub const MAX_ACTIVE_STREAMS: usize = 1024;
+pub const MAX_SCHEDULER_QUEUE_LEN: usize = 4096;
 
 /// Credit-based connection & per-stream flow controller (T4 DoS / OOM protection).
 #[derive(Debug)]
@@ -33,6 +35,10 @@ impl FlowController {
         self.conn_avail
     }
 
+    pub fn active_streams(&self) -> usize {
+        self.streams.len()
+    }
+
     pub fn stream_available(&self, stream_id: u32) -> u32 {
         *self.streams.get(&stream_id).unwrap_or(&self.stream_max)
     }
@@ -43,9 +49,12 @@ impl FlowController {
     }
 
     /// Consumes `bytes` of credit from both the connection window and `stream_id`'s window.
-    /// Exceeding either window immediately returns `Err(ErrorCode::FlowControlViolation)`.
+    /// Exceeding either window or `MAX_ACTIVE_STREAMS` returns `Err(ErrorCode::FlowControlViolation)`.
     pub fn consume(&mut self, stream_id: u32, bytes: u32) -> Result<(), ErrorCode> {
-        if bytes > self.conn_avail {
+        if stream_id == 0 || bytes > self.conn_avail {
+            return Err(ErrorCode::FlowControlViolation);
+        }
+        if !self.streams.contains_key(&stream_id) && self.streams.len() >= MAX_ACTIVE_STREAMS {
             return Err(ErrorCode::FlowControlViolation);
         }
         let s_avail = self.streams.entry(stream_id).or_insert(self.stream_max);
@@ -58,7 +67,7 @@ impl FlowController {
     }
 
     /// Applies an inbound `WINDOW_UPDATE` credit replenishment.
-    /// `stream_id == 0` replenishes the connection window; `stream_id > 0` replenishes that stream.
+    /// `stream_id == 0` replenishes the connection window; `stream_id > 0` replenishes an active stream.
     pub fn apply_window_update(&mut self, upd: WindowUpdatePayload) -> Result<(), ErrorCode> {
         if upd.credit_delta == 0 {
             return Err(ErrorCode::FlowControlViolation);
@@ -73,7 +82,11 @@ impl FlowController {
             }
             self.conn_avail = next;
         } else {
-            let s_avail = self.streams.entry(upd.stream_id).or_insert(self.stream_max);
+            // Never allocate a fresh map entry for an untracked stream_id (prevents DoS).
+            let s_avail = self
+                .streams
+                .get_mut(&upd.stream_id)
+                .ok_or(ErrorCode::FlowControlViolation)?;
             let next = s_avail
                 .checked_add(upd.credit_delta)
                 .ok_or(ErrorCode::FlowControlViolation)?;
@@ -96,6 +109,7 @@ impl FlowController {
 #[derive(Debug)]
 pub struct PriorityScheduler<T> {
     lanes: [VecDeque<T>; 4],
+    max_len: usize,
 }
 
 impl<T> Default for PriorityScheduler<T> {
@@ -106,6 +120,10 @@ impl<T> Default for PriorityScheduler<T> {
 
 impl<T> PriorityScheduler<T> {
     pub fn new() -> Self {
+        Self::with_capacity_limit(MAX_SCHEDULER_QUEUE_LEN)
+    }
+
+    pub fn with_capacity_limit(max_len: usize) -> Self {
         Self {
             lanes: [
                 VecDeque::new(),
@@ -113,11 +131,33 @@ impl<T> PriorityScheduler<T> {
                 VecDeque::new(),
                 VecDeque::new(),
             ],
+            max_len,
         }
     }
 
+    /// Enqueues an item into `lane` while strictly bounding total queue length to `max_len`.
+    /// If full, sheds one tail item from the lowest strictly lower-priority lane so a `BulkStream`
+    /// flood can never starve `Control` (`CANCEL`/`CLOSE`/`HEARTBEAT`) or `Interactive` frames.
+    pub fn try_enqueue(&mut self, lane: Lane, item: T) -> Result<(), ErrorCode> {
+        let target = lane as usize;
+        if self.len() >= self.max_len {
+            let mut shed = false;
+            for lower in (target + 1..4).rev() {
+                if self.lanes[lower].pop_back().is_some() {
+                    shed = true;
+                    break;
+                }
+            }
+            if !shed {
+                return Err(ErrorCode::FlowControlViolation);
+            }
+        }
+        self.lanes[target].push_back(item);
+        Ok(())
+    }
+
     pub fn enqueue(&mut self, lane: Lane, item: T) {
-        self.lanes[lane as usize].push_back(item);
+        let _ = self.try_enqueue(lane, item);
     }
 
     pub fn dequeue(&mut self) -> Option<(Lane, T)> {
@@ -194,5 +234,41 @@ mod tests {
             sched.dequeue(),
             Some((Lane::BulkStream, "bulk-0".to_owned()))
         );
+    }
+
+    #[test]
+    fn audit_regression_flow_controller_bounds_streams_and_rejects_unknown_window_update() {
+        let mut fc = FlowController::new(100 * 1024 * 1024, 1024);
+        // WINDOW_UPDATE for an untracked stream must fail without inserting into streams map.
+        assert_eq!(
+            fc.apply_window_update(WindowUpdatePayload {
+                stream_id: 9999,
+                credit_delta: 100,
+            }),
+            Err(ErrorCode::FlowControlViolation)
+        );
+        assert_eq!(fc.active_streams(), 0);
+
+        // Bounding active streams to MAX_ACTIVE_STREAMS blocks HashMap exhaustion.
+        for s in 1..=(MAX_ACTIVE_STREAMS as u32) {
+            fc.consume(s, 1).unwrap();
+        }
+        assert_eq!(
+            fc.consume(MAX_ACTIVE_STREAMS as u32 + 1, 1),
+            Err(ErrorCode::FlowControlViolation)
+        );
+
+        // PriorityScheduler stays bounded while allowing Control to preempt a full BulkStream flood.
+        let mut sched = PriorityScheduler::with_capacity_limit(8);
+        for i in 0..8u32 {
+            sched.try_enqueue(Lane::BulkStream, i).unwrap();
+        }
+        assert_eq!(
+            sched.try_enqueue(Lane::BulkStream, 99),
+            Err(ErrorCode::FlowControlViolation)
+        );
+        sched.try_enqueue(Lane::Control, 777).unwrap();
+        assert_eq!(sched.len(), 8);
+        assert_eq!(sched.dequeue(), Some((Lane::Control, 777)));
     }
 }

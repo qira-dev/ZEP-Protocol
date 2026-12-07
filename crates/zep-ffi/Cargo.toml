@@ -11,6 +11,9 @@ name = "zep"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 zep-bridge = { path = "../zep-bridge" }
 zep-core = { path = "../zep-core" }
+zep-net = { path = "../zep-net" }
+zep-sec = { path = "../zep-sec" }
 zep-wire = { path = "../zep-wire" }

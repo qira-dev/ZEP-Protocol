@@ -2,42 +2,59 @@
 
 //! Production Multi-Transport ZEP Daemon (`zepd`).
 //!
-//! Serves native ZEP v4.0 simultaneously across:
-//! - `zep+quic://` (TLS 1.3 + 0-RTT reconnect)
+//! Serves native ZEP v4 simultaneously across:
+//! - `zep+quic://` (TLS 1.3 + optional 0-RTT with mandatory Noise_IK anti-replay strike register)
 //! - `zep+wss://` (TLS 1.3 Binary WebSocket — Cloudflare Tunnel / HTTP reverse-proxy ready)
+//! - `zep+shm://` (Linux sealed `memfd` rings over `0600` Unix domain socket with `SO_PEERCRED`)
 //! - HTTP Discovery (`GET /.well-known/zep.json`) & Zero-Trust Token Exchange (`POST /zep/token`)
 //! - Local zero-config service registry (`$XDG_RUNTIME_DIR/zep/services.d/<name>.json`)
 //!
-//! Enforces `Noise_IK` E2EE, `Ed25519` attenuated capability tokens (`zep-cap`), constant-time
-//! `BLAKE3` schema pinning, `EXEC_DAG` batching, real-time `SUBSCRIBE`/`EVENT` notifications,
-//! and cryptographic `APPROVAL_REQ` / `APPROVAL_RESP` human-in-the-loop verification.
+//! Enforces `Noise_IK` E2EE, `ZPOP` Ed25519 Proof-of-Possession authentication, full `zep-cap`
+//! scope enforcement (`cap_ids`, `path_prefixes`, `max_timeout_ms`, per-session `RateLimiter`,
+//! mid-session expiry), constant-time `BLAKE3` schema pinning, `EXEC_DAG` batching with
+//! post-`$PREV`-expansion approval gates, `FlowController` (`WINDOW_UPDATE`), `JobWal` (`RESUME`),
+//! `HEARTBEAT`, `CANCEL`, `SUBSCRIBE`/`EVENT`, and session-bound cryptographic approvals.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use zep_bridge::PcNativeWorker;
-use zep_core::{DagRunner, SessionFsm, SubscriptionBroker};
+use zep_core::{DagRunner, FlowController, JobWal, SessionFsm, SubscriptionBroker, MAX_DAG_STEPS};
 use zep_net::{
     decode_hex32, default_services_dir, generate_self_signed_localhost, hex_encode,
-    write_local_descriptor, AuthDiscovery, LocalServiceDescriptor, NetError, QuicServer,
-    SelfSignedCert, TokenExchangeRequest, TokenExchangeResponse, TransportEndpoint, WsServer,
-    ZepDiscoveryManifest, ZepTransport, TOKEN_EXCHANGE_PATH, WELL_KNOWN_PATH,
+    write_local_descriptor, AuthDiscovery, LocalServiceDescriptor, NetError, NoiseIkStrikeRegister,
+    QuicServer, SelfSignedCert, TokenExchangeRequest, TokenExchangeResponse, TransportEndpoint,
+    WsServer, ZepDiscoveryManifest, ZepTransport, TOKEN_EXCHANGE_PATH, WELL_KNOWN_PATH,
 };
 use zep_sec::{
-    verify_approval, AuthorityKeypair, CapabilityScope, CapabilityToken, NoiseHandshake,
-    StaticKeypair,
+    is_safe_path_within, random_u64, verify_approval_bound, verify_auth_with_pop, AuthorityKeypair,
+    CapabilityScope, CapabilityToken, NoiseHandshake, RateLimiter, StaticKeypair,
+    VerifiedCapability,
 };
 use zep_wire::{
     flags, schema_hash, ApprovalReqPayload, ApprovalRespPayload, CapIndexPayload, DagStep,
     ErrorCode, ErrorPayload, ExecDagRequest, ExecRequest, Lane, MediaType, Opcode, ResultPayload,
-    SubscribePayload,
+    ResumePayload, SubscribePayload, WindowUpdatePayload, MAX_FRAME_PAYLOAD,
 };
+
+const MAX_CONCURRENT_CONNS: usize = 256;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_MAX_HEADER_BYTES: usize = 16 * 1024;
+const HTTP_MAX_LINE_BYTES: usize = 4 * 1024;
+const HTTP_MAX_BODY_BYTES: usize = 64 * 1024;
+const TOKEN_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const TOKEN_MAX_FAILS_PER_WINDOW: usize = 20;
+const EXEC_CACHE_MAX_ENTRIES: usize = 64;
+const EXEC_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const PREV_TOKEN: &[u8] = b"$PREV";
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -52,6 +69,14 @@ pub struct DaemonConfig {
     pub owner_approval_pubkey: Option<[u8; 32]>,
     /// Optional cap IDs requiring cryptographic `APPROVAL_REQ`/`APPROVAL_RESP` before execution.
     pub approval_required_caps: Vec<u32>,
+    /// Enables QUIC TLS 1.3 0-RTT early data (protected by `NoiseIkStrikeRegister`).
+    pub enable_0rtt: bool,
+    /// Allows non-loopback peers to call `POST /zep/token` (default `false` — loopback only).
+    pub allow_remote_token_exchange: bool,
+    /// Optional Linux Unix domain socket path for native `zep+shm://` sealed memfd ring sessions.
+    pub shm_socket_path: Option<PathBuf>,
+    /// Optional directory for disk-backed `JobWal` supporting `Opcode::Resume(job_id, byte_offset)`.
+    pub wal_dir: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -67,8 +92,53 @@ impl DaemonConfig {
             owner_grant_secret: owner_grant_secret.into(),
             owner_approval_pubkey: None,
             approval_required_caps: Vec::new(),
+            enable_0rtt: true,
+            allow_remote_token_exchange: false,
+            shm_socket_path: None,
+            wal_dir: None,
         }
     }
+}
+
+struct TokenFailLimiter {
+    attempts: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl TokenFailLimiter {
+    fn new() -> Self {
+        Self {
+            attempts: HashMap::new(),
+        }
+    }
+
+    fn is_blocked(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let q = self.attempts.entry(ip).or_default();
+        while let Some(&front) = q.front() {
+            if now.saturating_duration_since(front) >= TOKEN_FAIL_WINDOW {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        q.len() >= TOKEN_MAX_FAILS_PER_WINDOW
+    }
+
+    fn record_failure(&mut self, ip: IpAddr) {
+        if self.attempts.len() > 1024 && !self.attempts.contains_key(&ip) {
+            self.attempts.clear();
+        }
+        self.attempts
+            .entry(ip)
+            .or_default()
+            .push_back(Instant::now());
+    }
+}
+
+struct WalState {
+    wal: JobWal,
+    /// job_id -> owning session subject pubkey hex (prevents cross-client RESUME snooping)
+    owners: HashMap<u64, String>,
 }
 
 struct DaemonState {
@@ -78,13 +148,19 @@ struct DaemonState {
     owner_grant_hash: [u8; 32],
     owner_approval_pubkey: [u8; 32],
     approval_required_caps: Vec<u32>,
+    allow_remote_token_exchange: bool,
     manifest: ZepDiscoveryManifest,
+    strike_register: NoiseIkStrikeRegister,
+    token_fails: Mutex<TokenFailLimiter>,
+    wal: Option<Mutex<WalState>>,
+    conn_sem: Arc<Semaphore>,
 }
 
 pub struct RunningDaemon {
     pub quic_addr: SocketAddr,
     pub wss_addr: SocketAddr,
     pub http_addr: SocketAddr,
+    pub shm_socket_path: Option<PathBuf>,
     pub cert: SelfSignedCert,
     pub noise_pubkey: [u8; 32],
     pub root_authority_pubkey: [u8; 32],
@@ -96,8 +172,18 @@ pub struct RunningDaemon {
 
 impl RunningDaemon {
     pub async fn start(cfg: DaemonConfig) -> Result<Self, NetError> {
+        if cfg.owner_grant_secret.trim().is_empty() {
+            return Err(NetError::Transport(
+                "owner_grant_secret must not be empty".into(),
+            ));
+        }
+
         let cert = generate_self_signed_localhost()?;
-        let quic_srv = Arc::new(QuicServer::bind(cfg.quic_addr, &cert)?);
+        let quic_srv = Arc::new(if cfg.enable_0rtt {
+            QuicServer::bind_0rtt(cfg.quic_addr, &cert)?
+        } else {
+            QuicServer::bind(cfg.quic_addr, &cert)?
+        });
         let quic_addr = quic_srv.local_addr()?;
 
         let ws_srv = Arc::new(WsServer::bind(cfg.wss_addr, &cert).await?);
@@ -105,6 +191,15 @@ impl RunningDaemon {
 
         let http_listener = TcpListener::bind(cfg.http_addr).await?;
         let http_addr = http_listener.local_addr()?;
+
+        let wal = if let Some(ref dir) = cfg.wal_dir {
+            Some(Mutex::new(WalState {
+                wal: JobWal::open(dir)?,
+                owners: HashMap::new(),
+            }))
+        } else {
+            None
+        };
 
         let worker = PcNativeWorker::new(&cfg.root_dir);
         let noise_kp = StaticKeypair::generate();
@@ -118,18 +213,28 @@ impl RunningDaemon {
         let noise_pub_hex = hex_encode(&noise_kp.public_bytes());
         let root_pub_hex = hex_encode(&root_auth.public_bytes());
 
-        let transports = vec![
+        let mut transports = vec![
             TransportEndpoint {
                 uri: format!("zep+quic://{quic_addr}"),
-                zero_rtt: true,
+                zero_rtt: cfg.enable_0rtt,
             },
             TransportEndpoint {
                 uri: format!("zep+wss://{wss_addr}/zep"),
                 zero_rtt: false,
             },
         ];
+        #[cfg(target_os = "linux")]
+        if let Some(ref sock) = cfg.shm_socket_path {
+            transports.insert(
+                0,
+                TransportEndpoint {
+                    uri: format!("zep+shm://{}", sock.display()),
+                    zero_rtt: false,
+                },
+            );
+        }
 
-        let manifest = ZepDiscoveryManifest {
+        let mut manifest = ZepDiscoveryManifest {
             zep_version: env!("CARGO_PKG_VERSION").to_owned(),
             wire_version: zep_wire::ZEP_VERSION,
             codecs: vec!["zep-canon".into(), "rkyv".into()],
@@ -142,7 +247,9 @@ impl RunningDaemon {
                 methods: vec!["owner_grant".into()],
             }),
             capabilities_digest_blake3: cap_digest.clone(),
+            signature_hex: None,
         };
+        manifest.sign(&root_auth);
 
         let descriptor_path = if let Some(ref dir) = cfg.services_dir {
             let desc = LocalServiceDescriptor {
@@ -168,7 +275,12 @@ impl RunningDaemon {
             owner_grant_hash,
             owner_approval_pubkey,
             approval_required_caps: cfg.approval_required_caps,
+            allow_remote_token_exchange: cfg.allow_remote_token_exchange,
             manifest: manifest.clone(),
+            strike_register: NoiseIkStrikeRegister::default(),
+            token_fails: Mutex::new(TokenFailLimiter::new()),
+            wal,
+            conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
         });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -183,10 +295,15 @@ impl RunningDaemon {
                     tokio::select! {
                         _ = rx.changed() => break,
                         res = http_listener.accept() => {
-                            if let Ok((stream, _)) = res {
+                            if let Ok((stream, peer_addr)) = res {
+                                let Ok(permit) = Arc::clone(&st.conn_sem).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let st2 = Arc::clone(&st);
                                 tokio::spawn(async move {
-                                    let _ = handle_http_conn(stream, st2).await;
+                                    let _permit = permit;
+                                    let _ = handle_http_conn(stream, peer_addr, st2).await;
                                 });
                             }
                         }
@@ -195,7 +312,7 @@ impl RunningDaemon {
             }));
         }
 
-        // 2. QUIC (TLS 1.3 + 0-RTT)
+        // 2. QUIC (TLS 1.3) — spawn handshake + accept_bi per connection with timeout (no HoL DoS!)
         {
             let st = Arc::clone(&state);
             let mut rx = shutdown_rx.clone();
@@ -204,33 +321,56 @@ impl RunningDaemon {
                 loop {
                     tokio::select! {
                         _ = rx.changed() => break,
-                        res = q.accept() => {
-                            if let Ok(conn) = res {
-                                let st2 = Arc::clone(&st);
-                                tokio::spawn(async move {
+                        maybe_inc = q.accept_incoming() => {
+                            let Some(incoming) = maybe_inc else { break };
+                            let Ok(permit) = Arc::clone(&st.conn_sem).try_acquire_owned() else {
+                                drop(incoming);
+                                continue;
+                            };
+                            let st2 = Arc::clone(&st);
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if let Ok(Ok(conn)) = tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    QuicServer::finish_accept(incoming),
+                                )
+                                .await
+                                {
                                     serve_zep_transport(conn, st2).await;
-                                });
-                            }
+                                }
+                            });
                         }
                     }
                 }
             }));
         }
 
-        // 3. Binary WebSocket over TLS 1.3 (`zep+wss://`)
+        // 3. Binary WebSocket over TLS 1.3 (`zep+wss://`) — spawn TLS+WS handshake per connection!
         {
             let st = Arc::clone(&state);
-            let mut rx = shutdown_rx;
+            let mut rx = shutdown_rx.clone();
             let w = Arc::clone(&ws_srv);
             tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = rx.changed() => break,
-                        res = w.accept() => {
-                            if let Ok(conn) = res {
+                        res = w.accept_tcp() => {
+                            if let Ok((tcp, acceptor)) = res {
+                                let Ok(permit) = Arc::clone(&st.conn_sem).try_acquire_owned() else {
+                                    drop(tcp);
+                                    continue;
+                                };
                                 let st2 = Arc::clone(&st);
                                 tokio::spawn(async move {
-                                    serve_zep_transport(conn, st2).await;
+                                    let _permit = permit;
+                                    if let Ok(Ok(conn)) = tokio::time::timeout(
+                                        HANDSHAKE_TIMEOUT,
+                                        WsServer::handshake_ws(acceptor, tcp),
+                                    )
+                                    .await
+                                    {
+                                        serve_zep_transport(conn, st2).await;
+                                    }
                                 });
                             }
                         }
@@ -239,10 +379,80 @@ impl RunningDaemon {
             }));
         }
 
+        // 4. Optional Linux `zep+shm://` Unix domain socket listener with SO_PEERCRED UID check
+        let mut active_shm_path = None;
+        #[cfg(target_os = "linux")]
+        if let Some(sock_path) = cfg.shm_socket_path {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if let Ok(meta) = fs::symlink_metadata(&sock_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(NetError::Transport(
+                        "refusing to bind shm socket over symlink".into(),
+                    ));
+                }
+                let _ = fs::remove_file(&sock_path);
+            }
+            if let Some(parent) = sock_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let listener = tokio::net::UnixListener::bind(&sock_path)?;
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            let expected_uid = fs::metadata(&sock_path)?.uid();
+            active_shm_path = Some(sock_path);
+
+            let st = Arc::clone(&state);
+            let mut rx = shutdown_rx;
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        res = listener.accept() => {
+                            if let Ok((unix_stream, _)) = res {
+                                let Ok(permit) = Arc::clone(&st.conn_sem).try_acquire_owned() else {
+                                    drop(unix_stream);
+                                    continue;
+                                };
+                                let st2 = Arc::clone(&st);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let Ok(std_stream) = unix_stream.into_std() else { return };
+                                    let _ = std_stream.set_nonblocking(false);
+                                    let bootstrap = tokio::task::spawn_blocking(move || {
+                                        let cred = zep_shm::peer_cred(&std_stream)?;
+                                        if cred.uid != expected_uid {
+                                            return Err(std::io::Error::new(
+                                                std::io::ErrorKind::PermissionDenied,
+                                                "SO_PEERCRED uid mismatch",
+                                            ));
+                                        }
+                                        let (ch, cred) = zep_shm::ShmChannel::accept_over_unix(
+                                            &std_stream,
+                                            zep_shm::DEFAULT_RING_SIZE,
+                                            1,
+                                        )?;
+                                        Ok((ch, cred.pid))
+                                    })
+                                    .await;
+                                    if let Ok(Ok((ch, pid))) = bootstrap {
+                                        let transport =
+                                            zep_net::ShmTransport::new_with_peer_pid(ch, pid);
+                                        serve_zep_transport(transport, st2).await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = shutdown_rx;
+
         Ok(Self {
             quic_addr,
             wss_addr,
             http_addr,
+            shm_socket_path: active_shm_path,
             cert,
             noise_pubkey: noise_kp.public_bytes(),
             root_authority_pubkey: root_auth.public_bytes(),
@@ -261,6 +471,9 @@ impl RunningDaemon {
         if let Some(p) = self.descriptor_path.take() {
             let _ = fs::remove_file(p);
         }
+        if let Some(p) = self.shm_socket_path.take() {
+            let _ = fs::remove_file(p);
+        }
     }
 }
 
@@ -271,6 +484,9 @@ impl Drop for RunningDaemon {
             t.abort();
         }
         if let Some(p) = self.descriptor_path.take() {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(p) = self.shm_socket_path.take() {
             let _ = fs::remove_file(p);
         }
     }
@@ -291,37 +507,165 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-async fn handle_http_conn(stream: TcpStream, state: Arc<DaemonState>) -> Result<(), NetError> {
-    let mut rdr = BufReader::new(stream);
-    let mut req_line = String::new();
-    if rdr.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-    let mut content_len = 0usize;
-    loop {
-        let mut line = String::new();
-        let n = rdr.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0).min(64 * 1024);
-            }
-        }
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        rdr.read_exact(&mut body).await?;
-    }
+enum HttpParseErr {
+    Timeout,
+    BadRequest(&'static str),
+    HeadersTooLarge,
+    PayloadTooLarge,
+    Closed,
+}
 
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    let (method, path) = (
-        parts.first().copied().unwrap_or(""),
-        parts.get(1).copied().unwrap_or(""),
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    resp_body: &str,
+) -> Result<(), NetError> {
+    let http_resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
     );
+    stream.write_all(http_resp.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
 
-    let (status, resp_body) = match (method, path) {
+async fn read_http_request_bounded(
+    stream: &mut TcpStream,
+) -> Result<(String, String, Vec<u8>), HttpParseErr> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= HTTP_MAX_HEADER_BYTES {
+            return Err(HttpParseErr::HeadersTooLarge);
+        }
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| HttpParseErr::Closed)?;
+        if n == 0 {
+            return Err(HttpParseErr::Closed);
+        }
+        let room = HTTP_MAX_HEADER_BYTES - buf.len();
+        buf.extend_from_slice(&tmp[..n.min(room)]);
+        if n > room {
+            return Err(HttpParseErr::HeadersTooLarge);
+        }
+    };
+
+    let header_bytes = &buf[..header_end];
+    let header_str = std::str::from_utf8(header_bytes)
+        .map_err(|_| HttpParseErr::BadRequest("non-utf8 headers"))?;
+    let mut lines = header_str.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or(HttpParseErr::BadRequest("empty request"))?;
+    if req_line.len() > HTTP_MAX_LINE_BYTES {
+        return Err(HttpParseErr::HeadersTooLarge);
+    }
+
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if line.len() > HTTP_MAX_LINE_BYTES {
+            return Err(HttpParseErr::HeadersTooLarge);
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpParseErr::BadRequest("malformed header"));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HttpParseErr::BadRequest("transfer-encoding not supported"));
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            if content_len.is_some() {
+                return Err(HttpParseErr::BadRequest("duplicate content-length"));
+            }
+            let parsed: usize = val
+                .parse()
+                .map_err(|_| HttpParseErr::BadRequest("invalid content-length"))?;
+            if parsed > HTTP_MAX_BODY_BYTES {
+                return Err(HttpParseErr::PayloadTooLarge);
+            }
+            content_len = Some(parsed);
+        }
+    }
+
+    let cl = content_len.unwrap_or(0);
+    let already_read = &buf[header_end + 4..];
+    if already_read.len() > cl {
+        return Err(HttpParseErr::BadRequest("body exceeds content-length"));
+    }
+    let mut body = Vec::with_capacity(cl);
+    body.extend_from_slice(already_read);
+    if body.len() < cl {
+        let old_len = body.len();
+        body.resize(cl, 0);
+        stream
+            .read_exact(&mut body[old_len..])
+            .await
+            .map_err(|_| HttpParseErr::Closed)?;
+    }
+
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let path = parts.next().unwrap_or("").to_owned();
+    Ok((method, path, body))
+}
+
+async fn handle_http_conn(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    state: Arc<DaemonState>,
+) -> Result<(), NetError> {
+    let parsed =
+        match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request_bounded(&mut stream)).await
+        {
+            Ok(res) => res,
+            Err(_) => Err(HttpParseErr::Timeout),
+        };
+
+    let (method, path, body) = match parsed {
+        Ok(v) => v,
+        Err(HttpParseErr::Closed) => return Ok(()),
+        Err(HttpParseErr::Timeout) => {
+            return write_http_response(
+                &mut stream,
+                "408 Request Timeout",
+                r#"{"error":"request_timeout"}"#,
+            )
+            .await;
+        }
+        Err(HttpParseErr::HeadersTooLarge) => {
+            return write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                r#"{"error":"headers_too_large"}"#,
+            )
+            .await;
+        }
+        Err(HttpParseErr::PayloadTooLarge) => {
+            return write_http_response(
+                &mut stream,
+                "413 Payload Too Large",
+                r#"{"error":"payload_too_large"}"#,
+            )
+            .await;
+        }
+        Err(HttpParseErr::BadRequest(msg)) => {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                &format!(r#"{{"error":"{msg}"}}"#),
+            )
+            .await;
+        }
+    };
+
+    let (status, resp_body) = match (method.as_str(), path.as_str()) {
         ("GET", WELL_KNOWN_PATH) => match state.manifest.to_json_pretty() {
             Ok(j) => ("200 OK", j),
             Err(e) => ("500 Internal Server Error", format!(r#"{{"error":"{e}"}}"#)),
@@ -338,78 +682,125 @@ async fn handle_http_conn(stream: TcpStream, state: Arc<DaemonState>) -> Result<
             .to_string(),
         ),
         ("POST", TOKEN_EXCHANGE_PATH) => {
-            match serde_json::from_slice::<TokenExchangeRequest>(&body) {
-                Ok(req) => {
-                    let got_hash = *blake3::hash(req.credential.as_bytes()).as_bytes();
-                    if req.grant_type != "owner_grant"
-                        || !ct_eq_32(&got_hash, &state.owner_grant_hash)
-                    {
-                        ("403 Forbidden", r#"{"error":"invalid_grant"}"#.to_owned())
-                    } else if let Ok(subject_pub) = decode_hex32(&req.subject_pubkey_hex) {
-                        let ttl = req.ttl_secs.unwrap_or(3600).clamp(10, 86_400);
-                        let expires = now_unix() + ttl;
-                        let all_caps: Vec<u32> = state
-                            .worker
-                            .registry()
-                            .index_payload()
-                            .entries
-                            .into_iter()
-                            .map(|e| e.cap_id)
-                            .collect();
-                        let caps = if req.requested_caps.is_empty() {
-                            all_caps
-                        } else {
-                            req.requested_caps
+            if !state.allow_remote_token_exchange && !peer_addr.ip().is_loopback() {
+                (
+                    "403 Forbidden",
+                    r#"{"error":"loopback_only_token_exchange"}"#.to_owned(),
+                )
+            } else if state
+                .token_fails
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_blocked(peer_addr.ip())
+            {
+                (
+                    "429 Too Many Requests",
+                    r#"{"error":"rate_limited"}"#.to_owned(),
+                )
+            } else {
+                match serde_json::from_slice::<TokenExchangeRequest>(&body) {
+                    Ok(req) => {
+                        let got_hash = *blake3::hash(req.credential.as_bytes()).as_bytes();
+                        if req.grant_type != "owner_grant"
+                            || !ct_eq_32(&got_hash, &state.owner_grant_hash)
+                        {
+                            state
+                                .token_fails
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_failure(peer_addr.ip());
+                            ("403 Forbidden", r#"{"error":"invalid_grant"}"#.to_owned())
+                        } else if req.requested_caps.is_empty() {
+                            (
+                                "400 Bad Request",
+                                r#"{"error":"requested_caps_must_be_non_empty"}"#.to_owned(),
+                            )
+                        } else if let Ok(subject_pub) = decode_hex32(&req.subject_pubkey_hex) {
+                            let ttl = req.ttl_secs.unwrap_or(3600).clamp(10, 86_400);
+                            let expires = now_unix() + ttl;
+                            let all_caps: Vec<u32> = state
+                                .worker
+                                .registry()
+                                .index_payload()
+                                .entries
+                                .into_iter()
+                                .map(|e| e.cap_id)
+                                .collect();
+                            let caps: Vec<u32> = req
+                                .requested_caps
                                 .into_iter()
                                 .filter(|c| all_caps.contains(c))
-                                .collect()
-                        };
-                        let tok = CapabilityToken::mint(
-                            &state.root_auth,
-                            subject_pub,
-                            CapabilityScope {
-                                cap_ids: caps,
-                                path_prefixes: req.requested_prefixes,
-                                max_timeout_ms: 120_000,
-                                max_rate_per_sec: 10_000,
-                                expires_at_unix: expires,
-                                delegatable: true,
-                            },
-                        );
-                        let resp = TokenExchangeResponse {
-                            token_hex: hex_encode(&tok.encode()),
-                            expires_at_unix: expires,
-                            root_authority_pubkey: hex_encode(&state.root_auth.public_bytes()),
-                            noise_static_pubkey: hex_encode(&state.noise_kp.public_bytes()),
-                        };
-                        (
-                            "200 OK",
-                            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
-                        )
-                    } else {
-                        (
-                            "400 Bad Request",
-                            r#"{"error":"invalid_subject_pubkey_hex"}"#.to_owned(),
-                        )
+                                .collect();
+                            if caps.is_empty() {
+                                (
+                                    "400 Bad Request",
+                                    r#"{"error":"no_valid_requested_caps"}"#.to_owned(),
+                                )
+                            } else {
+                                let root_str =
+                                    state.worker.allowed_root().to_string_lossy().into_owned();
+                                let prefixes_ok = req
+                                    .requested_prefixes
+                                    .iter()
+                                    .all(|p| is_safe_path_within(p, &root_str));
+                                if !prefixes_ok {
+                                    (
+                                        "403 Forbidden",
+                                        r#"{"error":"requested_prefix_outside_root"}"#.to_owned(),
+                                    )
+                                } else {
+                                    let prefixes = if req.requested_prefixes.is_empty() {
+                                        vec![root_str]
+                                    } else {
+                                        req.requested_prefixes
+                                    };
+                                    let tok = CapabilityToken::mint(
+                                        &state.root_auth,
+                                        subject_pub,
+                                        CapabilityScope {
+                                            cap_ids: caps,
+                                            path_prefixes: prefixes,
+                                            max_timeout_ms: 120_000,
+                                            max_rate_per_sec: 10_000,
+                                            expires_at_unix: expires,
+                                            delegatable: false,
+                                        },
+                                    );
+                                    let resp = TokenExchangeResponse {
+                                        token_hex: hex_encode(&tok.encode()),
+                                        expires_at_unix: expires,
+                                        root_authority_pubkey: hex_encode(
+                                            &state.root_auth.public_bytes(),
+                                        ),
+                                        noise_static_pubkey: hex_encode(
+                                            &state.noise_kp.public_bytes(),
+                                        ),
+                                    };
+                                    (
+                                        "200 OK",
+                                        serde_json::to_string(&resp)
+                                            .unwrap_or_else(|_| "{}".into()),
+                                    )
+                                }
+                            }
+                        } else {
+                            (
+                                "400 Bad Request",
+                                r#"{"error":"invalid_subject_pubkey_hex"}"#.to_owned(),
+                            )
+                        }
                     }
+                    Err(_) => (
+                        "400 Bad Request",
+                        r#"{"error":"malformed_json"}"#.to_owned(),
+                    ),
                 }
-                Err(_) => (
-                    "400 Bad Request",
-                    r#"{"error":"malformed_json"}"#.to_owned(),
-                ),
             }
         }
         _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
     };
 
-    let http_resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-        resp_body.len()
-    );
-    let mut w = rdr.into_inner();
-    w.write_all(http_resp.as_bytes()).await?;
-    w.flush().await?;
-    Ok(())
+    write_http_response(&mut stream, status, &resp_body).await
 }
 
 async fn send_e2ee<T: ZepTransport>(
@@ -436,17 +827,361 @@ async fn send_e2ee<T: ZepTransport>(
     transport.send_raw_frame(&hdr, &ct).await
 }
 
+async fn send_e2ee_error<T: ZepTransport>(
+    transport: &mut T,
+    sess: &mut zep_sec::NoiseSession,
+    stream_id: u32,
+    code: ErrorCode,
+    message: impl Into<String>,
+) {
+    let err = ErrorPayload {
+        code,
+        message: message.into(),
+    }
+    .encode();
+    let _ = send_e2ee(
+        transport,
+        sess,
+        Opcode::Error,
+        flags::END_STREAM,
+        Lane::Control,
+        stream_id,
+        &err,
+    )
+    .await;
+}
+
+type ExecCacheKey = (u128, u32, [u8; 32]);
+
+struct ExecDedupCache {
+    map: HashMap<ExecCacheKey, (Opcode, Vec<u8>, u8)>,
+    order: VecDeque<ExecCacheKey>,
+    bytes: usize,
+}
+
+impl ExecDedupCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&self, key: &ExecCacheKey) -> Option<&(Opcode, Vec<u8>, u8)> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: ExecCacheKey, val: (Opcode, Vec<u8>, u8)) {
+        let sz = val.1.len();
+        if sz > EXEC_CACHE_MAX_BYTES {
+            return;
+        }
+        while !self.order.is_empty()
+            && (self.map.len() >= EXEC_CACHE_MAX_ENTRIES
+                || self.bytes.saturating_add(sz) > EXEC_CACHE_MAX_BYTES)
+        {
+            if let Some(old) = self.order.pop_front() {
+                if let Some(removed) = self.map.remove(&old) {
+                    self.bytes = self.bytes.saturating_sub(removed.1.len());
+                }
+            }
+        }
+        self.bytes = self.bytes.saturating_add(sz);
+        self.map.insert(key, val);
+        self.order.push_back(key);
+    }
+}
+
+enum PendingApproval {
+    Single {
+        expected: ApprovalReqPayload,
+        exec_req: ExecRequest,
+        use_canon: bool,
+        stream_id: u32,
+    },
+    Dag {
+        expected: ApprovalReqPayload,
+        dag: ExecDagRequest,
+        step_idx: usize,
+        resolved_arg: Vec<u8>,
+        combined: Vec<u8>,
+        use_canon: bool,
+        stream_id: u32,
+    },
+}
+
+impl PendingApproval {
+    fn expected(&self) -> &ApprovalReqPayload {
+        match self {
+            Self::Single { expected, .. } | Self::Dag { expected, .. } => expected,
+        }
+    }
+
+    fn stream_id(&self) -> u32 {
+        match self {
+            Self::Single { stream_id, .. } | Self::Dag { stream_id, .. } => *stream_id,
+        }
+    }
+}
+
+fn authorize_cap_and_constraints(
+    state: &DaemonState,
+    vc: &VerifiedCapability,
+    rate_limiter: &mut RateLimiter,
+    cap_id: u32,
+    arg: &[u8],
+) -> Result<(), (ErrorCode, String)> {
+    let info = state
+        .worker
+        .inspect_exec_constraints(cap_id, arg)
+        .map_err(|m| (ErrorCode::DecodeError, m))?;
+    vc.authorize_exec(
+        cap_id,
+        info.target_path.as_deref(),
+        info.requested_timeout_ms,
+        now_unix(),
+    )
+    .map_err(|e| (e.to_wire_code(), e.to_string()))?;
+    rate_limiter
+        .check_and_record()
+        .map_err(|e| (e.to_wire_code(), e.to_string()))?;
+    Ok(())
+}
+
+fn substitute_prev_bounded(arg: &[u8], prev: &[u8]) -> Result<Vec<u8>, (ErrorCode, String)> {
+    let max_bytes = MAX_FRAME_PAYLOAD as usize;
+    if arg == PREV_TOKEN {
+        if prev.len() > max_bytes {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                "$PREV expansion exceeded max payload".into(),
+            ));
+        }
+        return Ok(prev.to_vec());
+    }
+    if arg.len() < PREV_TOKEN.len() {
+        return Ok(arg.to_vec());
+    }
+    let mut out = Vec::with_capacity(arg.len().min(max_bytes));
+    let mut i = 0;
+    while i < arg.len() {
+        if i + PREV_TOKEN.len() <= arg.len() && &arg[i..i + PREV_TOKEN.len()] == PREV_TOKEN {
+            let next_len = out
+                .len()
+                .checked_add(prev.len())
+                .ok_or((ErrorCode::PayloadTooLarge, "$PREV overflow".into()))?;
+            if next_len > max_bytes {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    "$PREV expansion exceeded max payload".into(),
+                ));
+            }
+            out.extend_from_slice(prev);
+            i += PREV_TOKEN.len();
+        } else {
+            if out.len() >= max_bytes {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    "$PREV expansion exceeded max payload".into(),
+                ));
+            }
+            out.push(arg[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+async fn run_worker_blocking(
+    state: Arc<DaemonState>,
+    owner: String,
+    cap_id: u32,
+    arg: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    tokio::task::spawn_blocking(move || state.worker.execute_for_owner(&owner, cap_id, &arg))
+        .await
+        .map_err(|e| format!("worker task panicked: {e}"))?
+}
+
+fn record_wal_completed(state: &DaemonState, owner: &str, idem: u128, cap_id: u32, body: &[u8]) {
+    if idem == 0 {
+        return;
+    }
+    let Some(ref wal_mtx) = state.wal else {
+        return;
+    };
+    let mut guard = wal_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok((job_id, dup)) = guard.wal.create_or_dedup(idem, cap_id) {
+        if !dup {
+            guard.owners.insert(job_id, owner.to_owned());
+            let _ = guard.wal.append_output(job_id, body);
+            let _ = guard.wal.mark_completed(job_id, 0);
+        }
+    }
+}
+
+async fn execute_worker_req_async(
+    state: Arc<DaemonState>,
+    session_owner: String,
+    wal_owner: &str,
+    req: &ExecRequest,
+    use_canon: bool,
+) -> (Opcode, Vec<u8>, u8) {
+    match run_worker_blocking(
+        Arc::clone(&state),
+        session_owner,
+        req.cap_id,
+        req.arg.clone(),
+    )
+    .await
+    {
+        Ok(body) => {
+            record_wal_completed(&state, wal_owner, req.idempotency_key, req.cap_id, &body);
+            let res = ResultPayload { status: 0, body };
+            let bytes = if use_canon {
+                res.encode_canon()
+            } else {
+                res.encode()
+            };
+            let fl = flags::END_STREAM
+                | if use_canon {
+                    flags::CODEC_CANON
+                } else {
+                    flags::NONE
+                };
+            (Opcode::Result, bytes, fl)
+        }
+        Err(msg) => (
+            Opcode::Error,
+            ErrorPayload {
+                code: ErrorCode::ExecFailed,
+                message: msg,
+            }
+            .encode(),
+            flags::END_STREAM,
+        ),
+    }
+}
+
+/// Continues stepping a DAG from `start_idx`, pausing with `PendingApproval::Dag` whenever
+/// a step requires human-in-the-loop approval (hashing the **post-`$PREV`-expanded** arg!).
+#[allow(clippy::too_many_arguments)]
+async fn advance_dag_execution(
+    state: &Arc<DaemonState>,
+    owner: &str,
+    vc: &VerifiedCapability,
+    rate_limiter: &mut RateLimiter,
+    dag: ExecDagRequest,
+    start_idx: usize,
+    initial_approved_arg: Option<Vec<u8>>,
+    mut combined: Vec<u8>,
+    mut prev_out: Vec<u8>,
+    use_canon: bool,
+    stream_id: u32,
+) -> Result<Result<ResultPayload, PendingApproval>, (ErrorCode, String)> {
+    let max_out = zep_core::DEFAULT_MAX_DAG_OUTPUT_BYTES;
+    for idx in start_idx..dag.steps.len() {
+        let step = &dag.steps[idx];
+        let resolved_arg = if idx == start_idx {
+            if let Some(ref approved) = initial_approved_arg {
+                approved.clone()
+            } else {
+                substitute_prev_bounded(&step.arg, &prev_out)?
+            }
+        } else {
+            substitute_prev_bounded(&step.arg, &prev_out)?
+        };
+
+        // Re-verify schema pin and full token scope on the post-$PREV-expanded argument!
+        state
+            .worker
+            .registry()
+            .verify_pin(step.cap_id, &step.schema_blake3)
+            .map_err(|c| (c, format!("step {idx} schema pin mismatch")))?;
+        authorize_cap_and_constraints(state, vc, rate_limiter, step.cap_id, &resolved_arg)?;
+
+        let already_approved_this_step = idx == start_idx && initial_approved_arg.is_some();
+        if !already_approved_this_step && state.approval_required_caps.contains(&step.cap_id) {
+            let aid = random_u64();
+            let areq = ApprovalReqPayload {
+                approval_id: aid,
+                cap_id: step.cap_id,
+                args_blake3: schema_hash(&resolved_arg),
+                summary: format!("Approve DAG step {idx} cap_id={} execution", step.cap_id),
+            };
+            return Ok(Err(PendingApproval::Dag {
+                expected: areq,
+                dag,
+                step_idx: idx,
+                resolved_arg,
+                combined,
+                use_canon,
+                stream_id,
+            }));
+        }
+
+        let out = run_worker_blocking(
+            Arc::clone(state),
+            owner.to_owned(),
+            step.cap_id,
+            resolved_arg,
+        )
+        .await
+        .map_err(|msg| (ErrorCode::ExecFailed, format!("step {idx} failed: {msg}")))?;
+
+        let out_len_u32 = u32::try_from(out.len()).map_err(|_| {
+            (
+                ErrorCode::PayloadTooLarge,
+                "dag step output exceeds u32::MAX".into(),
+            )
+        })?;
+        if combined.len().saturating_add(4 + out.len()) > max_out {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                format!("dag output exceeded {max_out} bytes"),
+            ));
+        }
+        combined.extend_from_slice(&out_len_u32.to_le_bytes());
+        combined.extend_from_slice(&out);
+        prev_out = out;
+    }
+
+    Ok(Ok(ResultPayload {
+        status: 0,
+        body: combined,
+    }))
+}
+
 async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<DaemonState>) {
     let mut fsm = SessionFsm::new(transport.epoch());
-    let mut dag_runner = DagRunner::default();
+    let mut _dag_runner = DagRunner::default();
+    let mut flow = FlowController::with_defaults();
     let mut pubsub = SubscriptionBroker::new();
+    let mut exec_cache = ExecDedupCache::new();
     let mut noise: Option<zep_sec::NoiseSession> = None;
-    let mut verified_cap = None;
-    let mut pending_approval: Option<(ApprovalReqPayload, ExecRequest, bool, u32)> = None;
-    let mut approval_seq: u64 = 1;
+    let mut verified_cap: Option<VerifiedCapability> = None;
+    let mut rate_limiter: Option<RateLimiter> = None;
+    let mut session_owner = format!("anon_{}", random_u64());
+    let mut wal_owner = session_owner.clone();
+    let mut pending_approval: Option<PendingApproval> = None;
+    let mut consumed_approvals: HashSet<u64> = HashSet::new();
 
     while let Ok(frame) = transport.recv_frame().await {
         let hdr = frame.header;
+        if (hdr.flags & flags::COMPRESSED_ZSTD) != 0 {
+            if let Some(sess) = noise.as_mut() {
+                send_e2ee_error(
+                    &mut transport,
+                    sess,
+                    hdr.stream_id,
+                    ErrorCode::DecodeError,
+                    "COMPRESSED_ZSTD is not negotiated on this daemon",
+                )
+                .await;
+            }
+            break;
+        }
         let use_canon = (hdr.flags & flags::CODEC_CANON) != 0;
         let codec_flag = if use_canon {
             flags::CODEC_CANON
@@ -483,10 +1218,10 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
             frame.payload
         };
 
-        if let Err(code) = fsm.on_frame(hdr.opcode, hdr.seq) {
+        if let Err(code) = fsm.on_frame_checked(hdr.opcode, hdr.seq, hdr.epoch) {
             let err = ErrorPayload {
                 code,
-                message: "invalid fsm transition".into(),
+                message: "invalid fsm transition or epoch".into(),
             }
             .encode();
             let _ = transport
@@ -503,6 +1238,32 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
 
         match hdr.opcode {
             Opcode::Hello => {
+                // Anti-replay strike register over the 32-byte Noise_IK initiator ephemeral pubkey.
+                if payload.len() < 32 {
+                    let err = ErrorPayload {
+                        code: ErrorCode::CryptoError,
+                        message: "truncated Noise_IK hello".into(),
+                    }
+                    .encode();
+                    let _ = transport
+                        .send_frame(Opcode::Error, flags::END_STREAM, Lane::Control, 0, &err)
+                        .await;
+                    break;
+                }
+                let mut eph = [0u8; 32];
+                eph.copy_from_slice(&payload[..32]);
+                if !state.strike_register.check_and_record(eph) {
+                    let err = ErrorPayload {
+                        code: ErrorCode::ReplayDetected,
+                        message: "replayed Noise_IK ephemeral handshake".into(),
+                    }
+                    .encode();
+                    let _ = transport
+                        .send_frame(Opcode::Error, flags::END_STREAM, Lane::Control, 0, &err)
+                        .await;
+                    break;
+                }
+
                 let mut hs = NoiseHandshake::new_ik_responder(state.noise_kp.clone(), b"ZEP/1");
                 if hs.read_message(&payload).is_err() {
                     break;
@@ -513,6 +1274,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 let Ok(sess) = hs.into_transport() else {
                     break;
                 };
+                session_owner = format!("sess_{}", hex_encode(&sess.handshake_hash()[..12]));
                 noise = Some(sess);
                 if transport
                     .send_frame(
@@ -530,10 +1292,22 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
             }
             Opcode::Auth => {
                 let Some(sess) = noise.as_mut() else { break };
-                match CapabilityToken::decode(&payload)
-                    .and_then(|t| t.verify_chain(&state.root_auth.public_bytes(), now_unix()))
-                {
+                let hs_hash = sess.handshake_hash();
+                match verify_auth_with_pop(
+                    &payload,
+                    &state.root_auth.public_bytes(),
+                    &hs_hash,
+                    now_unix(),
+                ) {
                     Ok(vc) => {
+                        let rps = vc.effective_scope.max_rate_per_sec;
+                        rate_limiter = Some(RateLimiter::new(rps));
+                        session_owner = format!(
+                            "subj_{}_{}",
+                            hex_encode(&vc.subject_pubkey[..8]),
+                            hex_encode(&hs_hash[..8])
+                        );
+                        wal_owner = format!("subj_{}", hex_encode(&vc.subject_pubkey));
                         verified_cap = Some(vc);
                         let _ = send_e2ee(
                             &mut transport,
@@ -547,28 +1321,212 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         .await;
                     }
                     Err(e) => {
-                        let err = ErrorPayload {
-                            code: e.to_wire_code(),
-                            message: e.to_string(),
-                        }
-                        .encode();
-                        let _ = send_e2ee(
-                            &mut transport,
-                            sess,
-                            Opcode::Error,
-                            flags::END_STREAM,
-                            Lane::Control,
-                            0,
-                            &err,
-                        )
-                        .await;
+                        send_e2ee_error(&mut transport, sess, 0, e.to_wire_code(), e.to_string())
+                            .await;
                         break;
                     }
                 }
             }
-            Opcode::CapIndex => {
+            Opcode::Heartbeat => {
                 let Some(sess) = noise.as_mut() else { break };
-                let idx: CapIndexPayload = state.worker.registry().index_payload();
+                let echo = &payload[..payload.len().min(64)];
+                let _ = send_e2ee(
+                    &mut transport,
+                    sess,
+                    Opcode::Heartbeat,
+                    flags::END_STREAM,
+                    Lane::Control,
+                    0,
+                    echo,
+                )
+                .await;
+            }
+            Opcode::WindowUpdate => {
+                let Some(sess) = noise.as_mut() else { break };
+                match WindowUpdatePayload::decode(&payload)
+                    .and_then(|upd| flow.apply_window_update(upd))
+                {
+                    Ok(()) => {}
+                    Err(code) => {
+                        send_e2ee_error(
+                            &mut transport,
+                            sess,
+                            hdr.stream_id,
+                            code,
+                            "invalid window update",
+                        )
+                        .await;
+                    }
+                }
+            }
+            Opcode::Data => {
+                let Some(sess) = noise.as_mut() else { break };
+                let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+                if let Err(code) = flow.consume(hdr.stream_id.max(1), len_u32) {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        code,
+                        "flow control violation on DATA",
+                    )
+                    .await;
+                    continue;
+                }
+                if (hdr.flags & flags::END_STREAM) != 0 {
+                    flow.close_stream(hdr.stream_id.max(1));
+                } else if len_u32 > 0 {
+                    // Replenish stream and connection credits cleanly.
+                    let _ = flow.apply_window_update(WindowUpdatePayload {
+                        stream_id: hdr.stream_id.max(1),
+                        credit_delta: len_u32,
+                    });
+                    let _ = flow.apply_window_update(WindowUpdatePayload {
+                        stream_id: 0,
+                        credit_delta: len_u32,
+                    });
+                    let ack = WindowUpdatePayload {
+                        stream_id: hdr.stream_id.max(1),
+                        credit_delta: len_u32,
+                    }
+                    .encode();
+                    let _ = send_e2ee(
+                        &mut transport,
+                        sess,
+                        Opcode::WindowUpdate,
+                        flags::END_STREAM,
+                        Lane::Control,
+                        hdr.stream_id,
+                        &ack,
+                    )
+                    .await;
+                }
+            }
+            Opcode::Cancel => {
+                let Some(sess) = noise.as_mut() else { break };
+                pending_approval = None;
+                flow.close_stream(hdr.stream_id);
+                let killed = state.worker.kill_owner_jobs(&session_owner);
+                let body = format!("CANCELLED jobs={killed}").into_bytes();
+                let res = ResultPayload { status: 0, body };
+                let out = if use_canon {
+                    res.encode_canon()
+                } else {
+                    res.encode()
+                };
+                let _ = send_e2ee(
+                    &mut transport,
+                    sess,
+                    Opcode::Result,
+                    flags::END_STREAM | codec_flag,
+                    Lane::Control,
+                    hdr.stream_id,
+                    &out,
+                )
+                .await;
+            }
+            Opcode::Resume => {
+                let (Some(sess), Some(vc)) = (noise.as_mut(), verified_cap.as_ref()) else {
+                    break;
+                };
+                if now_unix() >= vc.effective_scope.expires_at_unix {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        ErrorCode::TokenExpired,
+                        "capability token expired",
+                    )
+                    .await;
+                    continue;
+                }
+                let Ok(res_req) = ResumePayload::decode(&payload) else {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        ErrorCode::DecodeError,
+                        "malformed RESUME payload",
+                    )
+                    .await;
+                    continue;
+                };
+                let Some(ref wal_mtx) = state.wal else {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        ErrorCode::JobNotFound,
+                        "WAL resume not enabled on this daemon",
+                    )
+                    .await;
+                    continue;
+                };
+                let chunk_res = {
+                    let guard = wal_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .owners
+                        .get(&res_req.job_id)
+                        .is_some_and(|o| o != &wal_owner)
+                    {
+                        Err(ErrorCode::ScopeDenied)
+                    } else {
+                        guard
+                            .wal
+                            .read_from_offset(res_req.job_id, res_req.byte_offset, 256 * 1024)
+                    }
+                };
+                match chunk_res {
+                    Ok(chunk) => {
+                        let op = if chunk.completed {
+                            Opcode::Result
+                        } else {
+                            Opcode::Data
+                        };
+                        let out = if op == Opcode::Result {
+                            let rp = ResultPayload {
+                                status: chunk.exit_status,
+                                body: chunk.data,
+                            };
+                            if use_canon {
+                                rp.encode_canon()
+                            } else {
+                                rp.encode()
+                            }
+                        } else {
+                            chunk.data
+                        };
+                        let _ = send_e2ee(
+                            &mut transport,
+                            sess,
+                            op,
+                            flags::END_STREAM | codec_flag,
+                            Lane::BulkStream,
+                            hdr.stream_id,
+                            &out,
+                        )
+                        .await;
+                    }
+                    Err(code) => {
+                        send_e2ee_error(
+                            &mut transport,
+                            sess,
+                            hdr.stream_id,
+                            code,
+                            "resume job failed",
+                        )
+                        .await;
+                    }
+                }
+            }
+            Opcode::CapIndex => {
+                let (Some(sess), Some(vc)) = (noise.as_mut(), verified_cap.as_ref()) else {
+                    break;
+                };
+                let idx: CapIndexPayload = state
+                    .worker
+                    .registry()
+                    .filtered_index_payload(&vc.effective_scope.cap_ids);
                 let bytes = if use_canon {
                     idx.encode_canon()
                 } else {
@@ -586,111 +1544,133 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 .await;
             }
             Opcode::CapSchema => {
-                let Some(sess) = noise.as_mut() else { break };
-                if payload.len() == 4 {
-                    let cap_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                    match state.worker.registry().schema_response(cap_id) {
-                        Ok(resp) => {
-                            let bytes = if use_canon {
-                                resp.encode_canon()
-                            } else {
-                                resp.encode()
-                            };
-                            let _ = send_e2ee(
-                                &mut transport,
-                                sess,
-                                Opcode::CapSchema,
-                                flags::END_STREAM | codec_flag,
-                                Lane::Interactive,
-                                hdr.stream_id,
-                                &bytes,
-                            )
+                let (Some(sess), Some(vc)) = (noise.as_mut(), verified_cap.as_ref()) else {
+                    break;
+                };
+                if payload.len() != 4 {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        ErrorCode::DecodeError,
+                        "CAP_SCHEMA requires exact 4-byte cap_id",
+                    )
+                    .await;
+                    continue;
+                }
+                let cap_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                if !vc.effective_scope.cap_ids.contains(&cap_id) {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        ErrorCode::ScopeDenied,
+                        format!("cap_id {cap_id} not permitted by token"),
+                    )
+                    .await;
+                    continue;
+                }
+                match state.worker.registry().schema_response(cap_id) {
+                    Ok(resp) => {
+                        let bytes = if use_canon {
+                            resp.encode_canon()
+                        } else {
+                            resp.encode()
+                        };
+                        let _ = send_e2ee(
+                            &mut transport,
+                            sess,
+                            Opcode::CapSchema,
+                            flags::END_STREAM | codec_flag,
+                            Lane::Interactive,
+                            hdr.stream_id,
+                            &bytes,
+                        )
+                        .await;
+                    }
+                    Err(code) => {
+                        send_e2ee_error(&mut transport, sess, hdr.stream_id, code, "cap not found")
                             .await;
-                        }
-                        Err(code) => {
-                            let err = ErrorPayload {
-                                code,
-                                message: "cap not found".into(),
-                            }
-                            .encode();
-                            let _ = send_e2ee(
-                                &mut transport,
-                                sess,
-                                Opcode::Error,
-                                flags::END_STREAM,
-                                Lane::Control,
-                                hdr.stream_id,
-                                &err,
-                            )
-                            .await;
-                        }
                     }
                 }
             }
             Opcode::Subscribe => {
-                let Some(sess) = noise.as_mut() else { break };
+                let (Some(sess), Some(vc)) = (noise.as_mut(), verified_cap.as_ref()) else {
+                    break;
+                };
                 match SubscribePayload::decode_canon(&payload) {
                     Ok(sub) => {
-                        if let Err(code) = pubsub.apply(&sub) {
-                            let err = ErrorPayload {
-                                code,
-                                message: "subscribe failed".into(),
-                            }
-                            .encode();
-                            let _ = send_e2ee(
-                                &mut transport,
-                                sess,
-                                Opcode::Error,
-                                flags::END_STREAM,
-                                Lane::Control,
-                                hdr.stream_id,
-                                &err,
-                            )
-                            .await;
-                        } else {
-                            // Confirm subscription by pushing initial subscribed revision event
-                            if !sub.unsubscribe {
-                                let events = pubsub.publish(
-                                    &sub.uri,
-                                    MediaType::Json,
-                                    br#"{"subscribed":true}"#.to_vec(),
-                                );
-                                for ev in events {
-                                    let _ = send_e2ee(
+                        // Enforce token path_prefixes on `file://` subscriptions!
+                        if !sub.unsubscribe && !vc.effective_scope.path_prefixes.is_empty() {
+                            if let Some(raw_path) = sub.uri.strip_prefix("file://") {
+                                let cleaned = raw_path.trim_end_matches('*');
+                                let allowed = vc
+                                    .effective_scope
+                                    .cap_ids
+                                    .first()
+                                    .copied()
+                                    .is_some_and(|any_cap| {
+                                        vc.authorize_exec(any_cap, Some(cleaned), None, now_unix())
+                                            .is_ok()
+                                    });
+                                if !allowed {
+                                    send_e2ee_error(
                                         &mut transport,
                                         sess,
-                                        Opcode::Event,
-                                        flags::END_STREAM | flags::CODEC_CANON,
-                                        Lane::Interactive,
                                         hdr.stream_id,
-                                        &ev.encode_canon(),
+                                        ErrorCode::ScopeDenied,
+                                        "subscribe URI outside token path_prefixes",
                                     )
                                     .await;
+                                    continue;
                                 }
+                            }
+                        }
+                        if let Err(code) = pubsub.apply(&sub) {
+                            send_e2ee_error(
+                                &mut transport,
+                                sess,
+                                hdr.stream_id,
+                                code,
+                                "subscribe failed",
+                            )
+                            .await;
+                        } else if !sub.unsubscribe {
+                            let events = pubsub.publish(
+                                &sub.uri,
+                                MediaType::Json,
+                                br#"{"subscribed":true}"#.to_vec(),
+                            );
+                            for ev in events {
+                                let _ = send_e2ee(
+                                    &mut transport,
+                                    sess,
+                                    Opcode::Event,
+                                    flags::END_STREAM | flags::CODEC_CANON,
+                                    Lane::Interactive,
+                                    hdr.stream_id,
+                                    &ev.encode_canon(),
+                                )
+                                .await;
                             }
                         }
                     }
                     Err(code) => {
-                        let err = ErrorPayload {
-                            code,
-                            message: "bad subscribe payload".into(),
-                        }
-                        .encode();
-                        let _ = send_e2ee(
+                        send_e2ee_error(
                             &mut transport,
                             sess,
-                            Opcode::Error,
-                            flags::END_STREAM,
-                            Lane::Control,
                             hdr.stream_id,
-                            &err,
+                            code,
+                            "bad subscribe payload",
                         )
                         .await;
                     }
                 }
             }
             Opcode::Exec => {
-                let (Some(sess), Some(vc)) = (noise.as_mut(), verified_cap.as_ref()) else {
+                let (Some(sess), Some(vc), Some(rl)) =
+                    (noise.as_mut(), verified_cap.as_ref(), rate_limiter.as_mut())
+                else {
                     break;
                 };
                 let req = if use_canon {
@@ -699,40 +1679,21 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     ExecRequest::decode(&payload)
                 };
                 let Ok(req) = req else {
-                    let err = ErrorPayload {
-                        code: ErrorCode::DecodeError,
-                        message: "bad exec payload".into(),
-                    }
-                    .encode();
-                    let _ = send_e2ee(
+                    send_e2ee_error(
                         &mut transport,
                         sess,
-                        Opcode::Error,
-                        flags::END_STREAM,
-                        Lane::Control,
                         hdr.stream_id,
-                        &err,
+                        ErrorCode::DecodeError,
+                        "bad exec payload",
                     )
                     .await;
                     continue;
                 };
 
-                if let Err(e) = vc.authorize_exec(req.cap_id, None, None, now_unix()) {
-                    let err = ErrorPayload {
-                        code: e.to_wire_code(),
-                        message: e.to_string(),
-                    }
-                    .encode();
-                    let _ = send_e2ee(
-                        &mut transport,
-                        sess,
-                        Opcode::Error,
-                        flags::END_STREAM,
-                        Lane::Control,
-                        hdr.stream_id,
-                        &err,
-                    )
-                    .await;
+                if let Err((code, msg)) =
+                    authorize_cap_and_constraints(&state, vc, rl, req.cap_id, &req.arg)
+                {
+                    send_e2ee_error(&mut transport, sess, hdr.stream_id, code, msg).await;
                     continue;
                 }
                 if let Err(code) = state
@@ -740,28 +1701,41 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     .registry()
                     .verify_pin(req.cap_id, &req.schema_blake3)
                 {
-                    let err = ErrorPayload {
-                        code,
-                        message: "schema hash drift".into(),
-                    }
-                    .encode();
-                    let _ = send_e2ee(
+                    send_e2ee_error(
                         &mut transport,
                         sess,
-                        Opcode::Error,
-                        flags::END_STREAM,
-                        Lane::Control,
                         hdr.stream_id,
-                        &err,
+                        code,
+                        "schema hash drift",
                     )
                     .await;
                     continue;
                 }
 
+                // Plain EXEC idempotency deduplication cache (keyed by key + cap + arg hash).
+                let cache_key = if req.idempotency_key != 0 {
+                    let k = (req.idempotency_key, req.cap_id, schema_hash(&req.arg));
+                    if let Some((op, out_bytes, out_flags)) = exec_cache.get(&k) {
+                        let _ = send_e2ee(
+                            &mut transport,
+                            sess,
+                            *op,
+                            *out_flags,
+                            Lane::ToolCall,
+                            hdr.stream_id,
+                            out_bytes,
+                        )
+                        .await;
+                        continue;
+                    }
+                    Some(k)
+                } else {
+                    None
+                };
+
                 // Cryptographic Human-in-the-Loop Approval Gate when configured for this cap
                 if state.approval_required_caps.contains(&req.cap_id) {
-                    let aid = approval_seq;
-                    approval_seq += 1;
+                    let aid = random_u64();
                     let areq = ApprovalReqPayload {
                         approval_id: aid,
                         cap_id: req.cap_id,
@@ -769,7 +1743,12 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         summary: format!("Approve cap_id={} execution", req.cap_id),
                     };
                     let encoded = areq.encode_canon();
-                    pending_approval = Some((areq, req, use_canon, hdr.stream_id));
+                    pending_approval = Some(PendingApproval::Single {
+                        expected: areq,
+                        exec_req: req,
+                        use_canon,
+                        stream_id: hdr.stream_id,
+                    });
                     let _ = send_e2ee(
                         &mut transport,
                         sess,
@@ -783,7 +1762,19 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     continue;
                 }
 
-                let (op, out_bytes, out_flags) = execute_worker_req(&state.worker, &req, use_canon);
+                let (op, out_bytes, out_flags) = execute_worker_req_async(
+                    Arc::clone(&state),
+                    session_owner.clone(),
+                    &wal_owner,
+                    &req,
+                    use_canon,
+                )
+                .await;
+                if let Some(k) = cache_key {
+                    if op == Opcode::Result {
+                        exec_cache.insert(k, (op, out_bytes.clone(), out_flags));
+                    }
+                }
                 let _ = send_e2ee(
                     &mut transport,
                     sess,
@@ -796,73 +1787,204 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 .await;
             }
             Opcode::ApprovalResp => {
-                let Some(sess) = noise.as_mut() else { break };
-                let Some((expected_req, exec_req, orig_canon, orig_stream)) =
-                    pending_approval.take()
+                let (Some(sess), Some(vc), Some(rl)) =
+                    (noise.as_mut(), verified_cap.as_ref(), rate_limiter.as_mut())
                 else {
-                    let err = ErrorPayload {
-                        code: ErrorCode::InvalidState,
-                        message: "no pending approval".into(),
-                    }
-                    .encode();
-                    let _ = send_e2ee(
+                    break;
+                };
+                let Some(pending) = pending_approval.take() else {
+                    send_e2ee_error(
                         &mut transport,
                         sess,
-                        Opcode::Error,
-                        flags::END_STREAM,
-                        Lane::Control,
                         hdr.stream_id,
-                        &err,
+                        ErrorCode::InvalidState,
+                        "no pending approval",
                     )
                     .await;
                     continue;
                 };
-                match ApprovalRespPayload::decode_canon(&payload)
+                let orig_stream = pending.stream_id();
+                let expected = pending.expected().clone();
+                let hs_hash = sess.handshake_hash();
+
+                if consumed_approvals.contains(&expected.approval_id) {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        orig_stream,
+                        ErrorCode::ReplayDetected,
+                        "approval_id already consumed",
+                    )
+                    .await;
+                    continue;
+                }
+
+                let verified = ApprovalRespPayload::decode_canon(&payload)
                     .map_err(|_| None)
                     .and_then(|resp| {
-                        verify_approval(
+                        verify_approval_bound(
                             &resp,
-                            &expected_req,
+                            &expected,
                             &state.owner_approval_pubkey,
+                            &state.manifest.server_id,
+                            &hs_hash,
                             now_unix(),
                         )
                         .map_err(Some)
-                    }) {
+                    });
+
+                match verified {
                     Ok(true) => {
-                        let (op, out_bytes, out_flags) =
-                            execute_worker_req(&state.worker, &exec_req, orig_canon);
-                        let _ = send_e2ee(
-                            &mut transport,
-                            sess,
-                            op,
-                            out_flags,
-                            Lane::ToolCall,
-                            orig_stream,
-                            &out_bytes,
-                        )
-                        .await;
+                        consumed_approvals.insert(expected.approval_id);
+                        match pending {
+                            PendingApproval::Single {
+                                exec_req,
+                                use_canon: orig_canon,
+                                ..
+                            } => {
+                                // Re-verify token expiry, scope, rate limit & schema pin right before execution!
+                                if let Err((code, msg)) = authorize_cap_and_constraints(
+                                    &state,
+                                    vc,
+                                    rl,
+                                    exec_req.cap_id,
+                                    &exec_req.arg,
+                                ) {
+                                    send_e2ee_error(&mut transport, sess, orig_stream, code, msg)
+                                        .await;
+                                    continue;
+                                }
+                                if let Err(code) = state
+                                    .worker
+                                    .registry()
+                                    .verify_pin(exec_req.cap_id, &exec_req.schema_blake3)
+                                {
+                                    send_e2ee_error(
+                                        &mut transport,
+                                        sess,
+                                        orig_stream,
+                                        code,
+                                        "schema hash drift",
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                let (op, out_bytes, out_flags) = execute_worker_req_async(
+                                    Arc::clone(&state),
+                                    session_owner.clone(),
+                                    &wal_owner,
+                                    &exec_req,
+                                    orig_canon,
+                                )
+                                .await;
+                                if exec_req.idempotency_key != 0 && op == Opcode::Result {
+                                    let k = (
+                                        exec_req.idempotency_key,
+                                        exec_req.cap_id,
+                                        schema_hash(&exec_req.arg),
+                                    );
+                                    exec_cache.insert(k, (op, out_bytes.clone(), out_flags));
+                                }
+                                let _ = send_e2ee(
+                                    &mut transport,
+                                    sess,
+                                    op,
+                                    out_flags,
+                                    Lane::ToolCall,
+                                    orig_stream,
+                                    &out_bytes,
+                                )
+                                .await;
+                            }
+                            PendingApproval::Dag {
+                                dag,
+                                step_idx,
+                                resolved_arg,
+                                combined,
+                                use_canon: orig_canon,
+                                ..
+                            } => {
+                                match advance_dag_execution(
+                                    &state,
+                                    &session_owner,
+                                    vc,
+                                    rl,
+                                    dag,
+                                    step_idx,
+                                    Some(resolved_arg),
+                                    combined,
+                                    Vec::new(),
+                                    orig_canon,
+                                    orig_stream,
+                                )
+                                .await
+                                {
+                                    Ok(Ok(res)) => {
+                                        let bytes = if orig_canon {
+                                            res.encode_canon()
+                                        } else {
+                                            res.encode()
+                                        };
+                                        let cflag = if orig_canon {
+                                            flags::CODEC_CANON
+                                        } else {
+                                            flags::NONE
+                                        };
+                                        let _ = send_e2ee(
+                                            &mut transport,
+                                            sess,
+                                            Opcode::Result,
+                                            flags::END_STREAM | flags::BATCH_DAG | cflag,
+                                            Lane::ToolCall,
+                                            orig_stream,
+                                            &bytes,
+                                        )
+                                        .await;
+                                    }
+                                    Ok(Err(next_pending)) => {
+                                        let encoded = next_pending.expected().encode_canon();
+                                        pending_approval = Some(next_pending);
+                                        let _ = send_e2ee(
+                                            &mut transport,
+                                            sess,
+                                            Opcode::ApprovalReq,
+                                            flags::END_STREAM | flags::CODEC_CANON,
+                                            Lane::Control,
+                                            orig_stream,
+                                            &encoded,
+                                        )
+                                        .await;
+                                    }
+                                    Err((code, msg)) => {
+                                        send_e2ee_error(
+                                            &mut transport,
+                                            sess,
+                                            orig_stream,
+                                            code,
+                                            msg,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
                     }
                     Ok(false) | Err(_) => {
-                        let err = ErrorPayload {
-                            code: ErrorCode::ApprovalDenied,
-                            message: "approval denied or invalid signature".into(),
-                        }
-                        .encode();
-                        let _ = send_e2ee(
+                        send_e2ee_error(
                             &mut transport,
                             sess,
-                            Opcode::Error,
-                            flags::END_STREAM,
-                            Lane::Control,
                             orig_stream,
-                            &err,
+                            ErrorCode::ApprovalDenied,
+                            "approval denied or invalid signature",
                         )
                         .await;
                     }
                 }
             }
             Opcode::ExecDag => {
-                let (Some(sess), Some(vc)) = (noise.as_mut(), verified_cap.as_ref()) else {
+                let (Some(sess), Some(vc), Some(rl)) =
+                    (noise.as_mut(), verified_cap.as_ref(), rate_limiter.as_mut())
+                else {
                     break;
                 };
                 let dag = if use_canon {
@@ -870,34 +1992,71 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 } else {
                     ExecDagRequest::decode(&payload)
                 };
-                let Ok(dag) = dag else { continue };
-
-                let mut denied = None;
-                for s in &dag.steps {
-                    if let Err(e) = vc.authorize_exec(s.cap_id, None, None, now_unix()) {
-                        denied = Some((e.to_wire_code(), e.to_string()));
-                        break;
-                    }
-                }
-                if let Some((code, message)) = denied {
-                    let err = ErrorPayload { code, message }.encode();
-                    let _ = send_e2ee(
+                let Ok(dag) = dag else {
+                    send_e2ee_error(
                         &mut transport,
                         sess,
-                        Opcode::Error,
-                        flags::END_STREAM,
-                        Lane::Control,
                         hdr.stream_id,
-                        &err,
+                        ErrorCode::DecodeError,
+                        "bad EXEC_DAG payload",
+                    )
+                    .await;
+                    continue;
+                };
+                if dag.steps.is_empty() || dag.steps.len() > MAX_DAG_STEPS {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        ErrorCode::DecodeError,
+                        format!("dag step count {} out of bounds", dag.steps.len()),
                     )
                     .await;
                     continue;
                 }
-                let worker = &state.worker;
-                match dag_runner
-                    .execute(&dag, worker.registry(), |cid, arg| worker.execute(cid, arg))
+
+                // Pre-check pins & cap_ids across all steps before running any step.
+                let mut pre_err = None;
+                for (idx, s) in dag.steps.iter().enumerate() {
+                    if let Err(code) = state
+                        .worker
+                        .registry()
+                        .verify_pin(s.cap_id, &s.schema_blake3)
+                    {
+                        pre_err = Some((code, format!("step {idx} schema pin mismatch")));
+                        break;
+                    }
+                    if !vc.effective_scope.cap_ids.contains(&s.cap_id) {
+                        pre_err = Some((
+                            ErrorCode::ScopeDenied,
+                            format!("step {idx} cap_id {} not permitted", s.cap_id),
+                        ));
+                        break;
+                    }
+                }
+                if let Some((code, msg)) = pre_err {
+                    send_e2ee_error(&mut transport, sess, hdr.stream_id, code, msg).await;
+                    continue;
+                }
+
+                let dag_idem = dag.idempotency_key;
+                match advance_dag_execution(
+                    &state,
+                    &session_owner,
+                    vc,
+                    rl,
+                    dag,
+                    0,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    use_canon,
+                    hdr.stream_id,
+                )
+                .await
                 {
-                    Ok(res) => {
+                    Ok(Ok(res)) => {
+                        record_wal_completed(&state, &session_owner, dag_idem, 0, &res.body);
                         let bytes = if use_canon {
                             res.encode_canon()
                         } else {
@@ -914,18 +2073,22 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         )
                         .await;
                     }
-                    Err((code, message)) => {
-                        let err = ErrorPayload { code, message }.encode();
+                    Ok(Err(next_pending)) => {
+                        let encoded = next_pending.expected().encode_canon();
+                        pending_approval = Some(next_pending);
                         let _ = send_e2ee(
                             &mut transport,
                             sess,
-                            Opcode::Error,
-                            flags::END_STREAM,
+                            Opcode::ApprovalReq,
+                            flags::END_STREAM | flags::CODEC_CANON,
                             Lane::Control,
                             hdr.stream_id,
-                            &err,
+                            &encoded,
                         )
                         .await;
+                    }
+                    Err((code, msg)) => {
+                        send_e2ee_error(&mut transport, sess, hdr.stream_id, code, msg).await;
                     }
                 }
             }
@@ -945,42 +2108,23 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 let _ = transport.shutdown().await;
                 break;
             }
-            _ => {}
-        }
-    }
-}
-
-fn execute_worker_req(
-    worker: &PcNativeWorker,
-    req: &ExecRequest,
-    use_canon: bool,
-) -> (Opcode, Vec<u8>, u8) {
-    match worker.execute(req.cap_id, &req.arg) {
-        Ok(body) => {
-            let res = ResultPayload { status: 0, body };
-            let bytes = if use_canon {
-                res.encode_canon()
-            } else {
-                res.encode()
-            };
-            let fl = flags::END_STREAM
-                | if use_canon {
-                    flags::CODEC_CANON
-                } else {
-                    flags::NONE
-                };
-            (Opcode::Result, bytes, fl)
-        }
-        Err(msg) => (
-            Opcode::Error,
-            ErrorPayload {
-                code: ErrorCode::ExecFailed,
-                message: msg,
+            other => {
+                if let Some(sess) = noise.as_mut() {
+                    send_e2ee_error(
+                        &mut transport,
+                        sess,
+                        hdr.stream_id,
+                        ErrorCode::DecodeError,
+                        format!("unexpected client opcode {other:?}"),
+                    )
+                    .await;
+                }
             }
-            .encode(),
-            flags::END_STREAM,
-        ),
+        }
     }
+
+    // Ensure disconnected sessions never orphan background jobs.
+    state.worker.kill_owner_jobs(&session_owner);
 }
 
 /// Helper to build a single-step `DagStep` cleanly for callers.

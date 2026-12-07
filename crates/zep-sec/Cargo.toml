@@ -2,12 +2,15 @@
 name = "zep-sec"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Noise_IK/Noise_XX E2EE, Ed25519 attenuated capability tokens (zep-cap), Proof-of-Possession, BLAKE3 pinning, and Ed25519 approvals"
 
 [dependencies]
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
+getrandom = "0.4"
+x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
 zep-wire = { path = "../zep-wire" }
 zeroize = { version = "1.8", features = ["derive"] }

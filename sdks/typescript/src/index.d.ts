@@ -16,6 +16,7 @@ export declare const Flags: Readonly<{
   BATCH_DAG: 0x10;
   SLAB: 0x20;
   CODEC_CANON: 0x40;
+  TYPED_RESULT: 0x80;
 }>;
 
 export declare const Opcode: Readonly<{
@@ -212,7 +213,37 @@ export declare function encodeApprovalReqCanon(req: ApprovalReqPayload): Uint8Ar
 export declare function decodeApprovalReqCanon(buf: Uint8Array): ApprovalReqPayload;
 export declare function encodeApprovalRespCanon(resp: ApprovalRespPayload): Uint8Array;
 export declare function decodeApprovalRespCanon(buf: Uint8Array): ApprovalRespPayload;
-export declare function discoverWellKnown(baseUrl: string): Promise<Record<string, unknown>>;
+export interface ErrorPayload {
+  code: number;
+  message: string;
+}
+
+export interface WindowUpdatePayload {
+  streamId: number;
+  creditDelta: number;
+}
+
+export interface ResumePayload {
+  jobId: bigint;
+  byteOffset: bigint;
+}
+
+export interface SlabDescriptor {
+  length: bigint;
+  blake3: Uint8Array;
+}
+
+export declare function encodeErrorPayload(err: ErrorPayload): Uint8Array;
+export declare function decodeErrorPayload(buf: Uint8Array): ErrorPayload;
+export declare function encodeWindowUpdate(upd: WindowUpdatePayload): Uint8Array;
+export declare function decodeWindowUpdate(buf: Uint8Array): WindowUpdatePayload;
+export declare function encodeResumePayload(req: ResumePayload): Uint8Array;
+export declare function decodeResumePayload(buf: Uint8Array): ResumePayload;
+export declare function encodeSlabDescriptor(desc: SlabDescriptor): Uint8Array;
+export declare function decodeSlabDescriptor(buf: Uint8Array): SlabDescriptor;
+export declare function packBinaryFrame(header: Omit<FrameHeader, "payloadLen">, payload: Uint8Array): Uint8Array;
+export declare function unpackBinaryFrame(buf: Uint8Array, maxPayload?: number): { header: Required<FrameHeader> & { seq: bigint }; payload: Uint8Array };
+export declare function discoverWellKnown(baseUrl: string, timeoutMs?: number): Promise<Record<string, unknown>>;
 export declare function exchangeToken(
   baseUrl: string,
   request: {
@@ -222,7 +253,8 @@ export declare function exchangeToken(
     requested_caps: number[];
     requested_prefixes?: string[];
     ttl_secs?: number;
-  }
+  },
+  timeoutMs?: number
 ): Promise<{
   token_hex: string;
   expires_at_unix: number;

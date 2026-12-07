@@ -61,6 +61,20 @@ impl SessionFsm {
         Ok(self.epoch)
     }
 
+    /// Strict deterministic transition check enforcing both session epoch and monotonic sequence.
+    pub fn on_frame_checked(
+        &mut self,
+        opcode: Opcode,
+        seq: u64,
+        epoch: u32,
+    ) -> Result<SessionState, ErrorCode> {
+        if epoch != self.epoch {
+            self.state = SessionState::Closed;
+            return Err(ErrorCode::InvalidState);
+        }
+        self.on_frame(opcode, seq)
+    }
+
     /// Strict deterministic transition check. Any out-of-state frame forces Closed.
     pub fn on_frame(&mut self, opcode: Opcode, seq: u64) -> Result<SessionState, ErrorCode> {
         if let Some(prev) = self.last_seq {
@@ -156,6 +170,23 @@ impl CapRegistry {
         let entries = self
             .order
             .iter()
+            .filter_map(|id| self.caps.get(id))
+            .map(|c| CapIndexEntry {
+                cap_id: c.cap_id,
+                name: c.name.clone(),
+                tags: c.tags.clone(),
+                schema_blake3: c.schema_blake3,
+            })
+            .collect();
+        CapIndexPayload { entries }
+    }
+
+    /// Returns only capabilities present in `allowed_caps` (principle of least privilege).
+    pub fn filtered_index_payload(&self, allowed_caps: &[u32]) -> CapIndexPayload {
+        let entries = self
+            .order
+            .iter()
+            .filter(|id| allowed_caps.contains(id))
             .filter_map(|id| self.caps.get(id))
             .map(|c| CapIndexEntry {
                 cap_id: c.cap_id,
@@ -336,5 +367,28 @@ mod tests {
             reg.verify_pin(1, &original).err(),
             Some(ErrorCode::SchemaDrift)
         );
+    }
+
+    #[test]
+    fn fsm_rejects_mismatched_epoch_and_filters_registry() {
+        let mut fsm = SessionFsm::new(7);
+        assert_eq!(
+            fsm.on_frame_checked(Opcode::Hello, 1, 6),
+            Err(ErrorCode::InvalidState)
+        );
+        assert_eq!(fsm.state(), SessionState::Closed);
+
+        let mut fsm2 = SessionFsm::new(7);
+        assert_eq!(
+            fsm2.on_frame_checked(Opcode::Hello, 1, 7),
+            Ok(SessionState::AuthWait)
+        );
+
+        let mut reg = CapRegistry::new();
+        reg.register(1, "a", "t", b"1".to_vec());
+        reg.register(2, "b", "t", b"2".to_vec());
+        let filtered = reg.filtered_index_payload(&[2]);
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].cap_id, 2);
     }
 }

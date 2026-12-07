@@ -17,28 +17,38 @@ import {
   decodeApprovalRespCanon,
   decodeCapIndexCanon,
   decodeCapSchemaCanon,
+  decodeErrorPayload,
   decodeEventCanon,
   decodeExecCanon,
   decodeExecDagCanon,
   decodeFrameHeader,
   decodeProgressCanon,
   decodeResultCanon,
+  decodeResumePayload,
+  decodeSlabDescriptor,
   decodeSubscribeCanon,
   decodeTypedResultCanon,
+  decodeWindowUpdate,
   discoverWellKnown,
   encodeApprovalReqCanon,
   encodeApprovalRespCanon,
   encodeCapIndexCanon,
   encodeCapSchemaCanon,
+  encodeErrorPayload,
   encodeEventCanon,
   encodeExecCanon,
   encodeExecDagCanon,
   encodeFrameHeader,
   encodeProgressCanon,
   encodeResultCanon,
+  encodeResumePayload,
+  encodeSlabDescriptor,
   encodeSubscribeCanon,
   encodeTypedResultCanon,
+  encodeWindowUpdate,
   exchangeToken,
+  packBinaryFrame,
+  unpackBinaryFrame,
 } from "../src/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -252,14 +262,63 @@ test("discoverWellKnown and exchangeToken HTTP helpers", async () => {
     assert.equal(manifest.service_name, "test-zepd");
 
     const tok = await exchangeToken(`http://127.0.0.1:${port}`, {
+      grant_type: "owner_grant",
+      credential: "test-secret",
       subject_pubkey_hex: "11".repeat(32),
-      cap_ids: [1, 2],
+      requested_caps: [1, 2],
+      requested_prefixes: [],
       ttl_secs: 600,
     });
     assert.equal(tok.token_hex, "deadbeef");
   } finally {
     server.close();
   }
+});
+
+test("Audit regressions: integer bounds, UTF-8 truncation, new codecs, binary frame pack, and URL scheme guard", async () => {
+  assert.equal(Flags.TYPED_RESULT, 0x80);
+  // Conflicting SLAB | E2EE rejected
+  const badHdr = encodeFrameHeader({
+    opcode: Opcode.DATA,
+    flags: Flags.SLAB | Flags.E2EE,
+    lane: Lane.TOOL_CALL,
+    streamId: 1,
+    payloadLen: 40,
+    seq: 1n,
+    epoch: 1,
+  });
+  assert.throws(() => decodeFrameHeader(badHdr), (e) => e instanceof ZepWireError);
+
+  // Strict integer validation rejects NaN and negative numbers
+  assert.throws(() => encodeResultCanon({ status: -1, body: new Uint8Array() }), RangeError);
+  assert.throws(() => encodeResultCanon({ status: Number.NaN, body: new Uint8Array() }), RangeError);
+
+  // UTF-8 boundary truncation of >65535B multi-byte emoji string decodes cleanly
+  const longEmoji = "😀".repeat(20000);
+  const encProg = encodeProgressCanon({ streamId: 1, completed: 1n, total: 2n, stage: longEmoji });
+  const decProg = decodeProgressCanon(encProg);
+  assert.ok(new TextEncoder().encode(decProg.stage).length <= 0xffff);
+
+  // ErrorPayload, WindowUpdate, ResumePayload, SlabDescriptor, BinaryFrame roundtrip
+  const errObj = { code: ErrorCode.SCOPE_DENIED, message: "denied" };
+  assert.deepEqual(decodeErrorPayload(encodeErrorPayload(errObj)), errObj);
+  const wu = { streamId: 3, creditDelta: 4096 };
+  assert.deepEqual(decodeWindowUpdate(encodeWindowUpdate(wu)), wu);
+  const res = { jobId: 99n, byteOffset: 1024n };
+  assert.deepEqual(decodeResumePayload(encodeResumePayload(res)), res);
+  const sd = { length: 12345n, blake3: filled(0xaa, 32) };
+  assert.deepEqual(decodeSlabDescriptor(encodeSlabDescriptor(sd)), sd);
+
+  const packed = packBinaryFrame(
+    { opcode: Opcode.HEARTBEAT, flags: Flags.END_STREAM, lane: Lane.CONTROL, streamId: 0, seq: 5n, epoch: 1 },
+    enc.encode("ping")
+  );
+  const unpacked = unpackBinaryFrame(packed);
+  assert.equal(unpacked.header.opcode, Opcode.HEARTBEAT);
+  assert.deepEqual(unpacked.payload, enc.encode("ping"));
+
+  // Non-http(s) schemes rejected
+  await assert.rejects(() => discoverWellKnown("file:///etc/passwd"), TypeError);
 });
 
 test("live cross-process zepd discovery and Ed25519 zep-cap token exchange", async (t) => {

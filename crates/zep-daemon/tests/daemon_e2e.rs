@@ -5,17 +5,20 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use zep_bridge::{CAP_PC_LIST, CAP_PC_READ, CAP_PC_WRITE};
+use zep_bridge::{CAP_PC_LIST, CAP_PC_READ, CAP_PC_SHELL, CAP_PC_WRITE};
 use zep_daemon::{DaemonConfig, RunningDaemon};
 use zep_net::{
     decode_hex_vec, discover_local_services, hex_encode, QuicClientEndpoint, TokenExchangeRequest,
     TokenExchangeResponse, WsTransport, ZepDiscoveryManifest, ZepTransport, TOKEN_EXCHANGE_PATH,
     WELL_KNOWN_PATH,
 };
-use zep_sec::{sign_approval, AuthorityKeypair, NoiseHandshake, StaticKeypair};
+use zep_sec::{
+    encode_auth_with_pop, sign_approval_bound, AuthorityKeypair, CapabilityToken, NoiseHandshake,
+    StaticKeypair,
+};
 use zep_wire::{
     flags, ApprovalReqPayload, CapIndexPayload, DagStep, ErrorCode, ErrorPayload, EventPayload,
-    ExecDagRequest, ExecRequest, Lane, Opcode, ResultPayload, SubscribePayload,
+    ExecDagRequest, ExecRequest, Lane, Opcode, ResultPayload, ResumePayload, SubscribePayload,
 };
 
 struct TmpDir(PathBuf);
@@ -36,12 +39,16 @@ impl Drop for TmpDir {
     }
 }
 
-async fn http_req(addr: std::net::SocketAddr, req: &str) -> String {
+async fn http_req_raw(addr: std::net::SocketAddr, req: &str) -> String {
     let mut s = TcpStream::connect(addr).await.unwrap();
-    s.write_all(req.as_bytes()).await.unwrap();
+    let _ = s.write_all(req.as_bytes()).await;
     let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
-    let txt = String::from_utf8(out).unwrap();
+    let _ = s.read_to_end(&mut out).await;
+    String::from_utf8(out).unwrap()
+}
+
+async fn http_req(addr: std::net::SocketAddr, req: &str) -> String {
+    let txt = http_req_raw(addr, req).await;
     txt.split_once("\r\n\r\n")
         .map(|(_, b)| b.to_owned())
         .unwrap_or(txt)
@@ -51,13 +58,21 @@ async fn http_req(addr: std::net::SocketAddr, req: &str) -> String {
 async fn zepd_discovery_token_exchange_quic_0rtt_wss_pubsub_and_approval() {
     let root = TmpDir::new("root");
     let svc_dir = TmpDir::new("services");
+    let wal_dir = TmpDir::new("wal");
     fs::write(root.0.join("hello.txt"), "hello-from-zepd-v4").unwrap();
 
     let owner_approval = AuthorityKeypair::generate();
     let mut cfg = DaemonConfig::local_ephemeral(root.0.clone(), "super-grant-secret");
     cfg.services_dir = Some(svc_dir.0.clone());
+    cfg.wal_dir = Some(wal_dir.0.clone());
     cfg.owner_approval_pubkey = Some(owner_approval.public_bytes());
     cfg.approval_required_caps = vec![CAP_PC_WRITE];
+    #[cfg(target_os = "linux")]
+    let shm_sock = svc_dir.0.join("zepd_test.sock");
+    #[cfg(target_os = "linux")]
+    {
+        cfg.shm_socket_path = Some(shm_sock.clone());
+    }
 
     let daemon = RunningDaemon::start(cfg).await.unwrap();
 
@@ -69,13 +84,14 @@ async fn zepd_discovery_token_exchange_quic_0rtt_wss_pubsub_and_approval() {
         hex_encode(&daemon.noise_pubkey)
     );
 
-    // 2. Fetch `GET /.well-known/zep.json`
+    // 2. Fetch `GET /.well-known/zep.json` and verify Ed25519 manifest signature
     let manifest_raw = http_req(
         daemon.http_addr,
         &format!("GET {WELL_KNOWN_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
     )
     .await;
     let manifest = ZepDiscoveryManifest::from_json(&manifest_raw).unwrap();
+    manifest.verify_signature().unwrap();
     assert_eq!(manifest.noise_pubkey_bytes().unwrap(), daemon.noise_pubkey);
 
     // 3. Exchange grant at `POST /zep/token` for Ed25519 `zep-cap` token
@@ -99,11 +115,25 @@ async fn zepd_discovery_token_exchange_quic_0rtt_wss_pubsub_and_approval() {
     .await;
     let ex_resp: TokenExchangeResponse = serde_json::from_str(&ex_raw).unwrap();
     let token_bytes = decode_hex_vec(&ex_resp.token_hex).unwrap();
+    let token = CapabilityToken::decode(&token_bytes).unwrap();
+    assert!(
+        !token.root_scope.delegatable,
+        "exchanged tokens default non-delegatable"
+    );
 
     // 4. Connect via QUIC (1-RTT warms ticket, 2nd connect verifies 0-RTT!) with ZEP-Canon codec
     let qep = QuicClientEndpoint::new(&daemon.cert.cert_der).unwrap();
     let c1 = qep.connect(daemon.quic_addr, "localhost").await.unwrap();
-    run_client_flow(c1, daemon.noise_pubkey, &token_bytes, &owner_approval).await;
+    run_client_flow(
+        c1,
+        daemon.noise_pubkey,
+        &daemon.manifest.server_id,
+        &root.0,
+        &client_auth,
+        &token,
+        &owner_approval,
+    )
+    .await;
 
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     let (c2, used_0rtt) = qep
@@ -111,22 +141,419 @@ async fn zepd_discovery_token_exchange_quic_0rtt_wss_pubsub_and_approval() {
         .await
         .unwrap();
     assert!(used_0rtt, "expected QUIC 0-RTT reconnect against zepd");
-    run_client_flow(c2, daemon.noise_pubkey, &token_bytes, &owner_approval).await;
+    run_client_flow(
+        c2,
+        daemon.noise_pubkey,
+        &daemon.manifest.server_id,
+        &root.0,
+        &client_auth,
+        &token,
+        &owner_approval,
+    )
+    .await;
 
     // 5. Connect via `zep+wss://` (Cloudflare Tunnel compatible binary WebSocket)
     let ws = WsTransport::connect(daemon.wss_addr, "localhost", &daemon.cert.cert_der)
         .await
         .unwrap();
-    run_client_flow(ws, daemon.noise_pubkey, &token_bytes, &owner_approval).await;
+    run_client_flow(
+        ws,
+        daemon.noise_pubkey,
+        &daemon.manifest.server_id,
+        &root.0,
+        &client_auth,
+        &token,
+        &owner_approval,
+    )
+    .await;
+
+    // 6. Connect via Linux native `zep+shm://` Unix socket!
+    #[cfg(target_os = "linux")]
+    {
+        let sock = shm_sock.clone();
+        let ch = tokio::task::spawn_blocking(move || {
+            let u = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+            zep_shm::ShmChannel::connect_over_unix(&u, 1).unwrap()
+        })
+        .await
+        .unwrap();
+        let shm_t = zep_net::ShmTransport::new(ch);
+        run_client_flow(
+            shm_t,
+            daemon.noise_pubkey,
+            &daemon.manifest.server_id,
+            &root.0,
+            &client_auth,
+            &token,
+            &owner_approval,
+        )
+        .await;
+    }
 
     daemon.shutdown().await;
     assert!(discover_local_services(&svc_dir.0).unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn audit_regression_zepd_pop_http_bounds_dag_approval_path_scope_and_strike_register() {
+    let root = TmpDir::new("audit_root");
+    let sub_a = root.0.join("allowed");
+    let sub_b = root.0.join("forbidden");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    fs::write(sub_a.join("ok.txt"), "allowed-data").unwrap();
+    fs::write(sub_b.join("secret.txt"), "forbidden-data").unwrap();
+
+    let owner_approval = AuthorityKeypair::generate();
+    let mut cfg = DaemonConfig::local_ephemeral(root.0.clone(), "audit-secret");
+    cfg.services_dir = None;
+    cfg.owner_approval_pubkey = Some(owner_approval.public_bytes());
+    cfg.approval_required_caps = vec![CAP_PC_WRITE];
+
+    let daemon = RunningDaemon::start(cfg).await.unwrap();
+
+    // 1. HTTP parser hardening: oversized header (>16 KiB) -> 431; duplicate Content-Length -> 400
+    let huge_hdr = format!(
+        "GET /health HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+        "A".repeat(20_000)
+    );
+    let r_431 = http_req_raw(daemon.http_addr, &huge_hdr).await;
+    assert!(r_431.starts_with("HTTP/1.1 431"), "got: {r_431}");
+
+    let dup_cl = "POST /zep/token HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+    let r_400 = http_req_raw(daemon.http_addr, dup_cl).await;
+    assert!(r_400.starts_with("HTTP/1.1 400"), "got: {r_400}");
+
+    // 2. Empty requested_caps rejected (no wildcard all-caps escalation!)
+    let client_auth = AuthorityKeypair::generate();
+    let attacker_auth = AuthorityKeypair::generate();
+    let empty_caps = serde_json::to_string(&TokenExchangeRequest {
+        grant_type: "owner_grant".into(),
+        credential: "audit-secret".into(),
+        subject_pubkey_hex: hex_encode(&client_auth.public_bytes()),
+        requested_caps: vec![],
+        requested_prefixes: vec![],
+        ttl_secs: Some(300),
+    })
+    .unwrap();
+    let r_empty = http_req_raw(
+        daemon.http_addr,
+        &format!(
+            "POST {TOKEN_EXCHANGE_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{empty_caps}",
+            empty_caps.len()
+        ),
+    )
+    .await;
+    assert!(r_empty.starts_with("HTTP/1.1 400"), "got: {r_empty}");
+
+    // Mint a path-prefix restricted token for `sub_a` only, caps = [READ, WRITE]
+    let scoped_req = serde_json::to_string(&TokenExchangeRequest {
+        grant_type: "owner_grant".into(),
+        credential: "audit-secret".into(),
+        subject_pubkey_hex: hex_encode(&client_auth.public_bytes()),
+        requested_caps: vec![CAP_PC_READ, CAP_PC_WRITE],
+        requested_prefixes: vec![sub_a.to_string_lossy().into_owned()],
+        ttl_secs: Some(300),
+    })
+    .unwrap();
+    let scoped_raw = http_req(
+        daemon.http_addr,
+        &format!(
+            "POST {TOKEN_EXCHANGE_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{scoped_req}",
+            scoped_req.len()
+        ),
+    )
+    .await;
+    let ex: TokenExchangeResponse = serde_json::from_str(&scoped_raw).unwrap();
+    let token = CapabilityToken::decode(&decode_hex_vec(&ex.token_hex).unwrap()).unwrap();
+
+    // 3. Stolen bearer token (raw token OR PoP signed by wrong key) MUST fail AuthDenied!
+    {
+        let mut ws = WsTransport::connect(daemon.wss_addr, "localhost", &daemon.cert.cert_der)
+            .await
+            .unwrap();
+        let mut hs = NoiseHandshake::new_ik_initiator(
+            StaticKeypair::generate(),
+            daemon.noise_pubkey,
+            b"ZEP/1",
+        );
+        let m1 = hs.write_message(b"hi").unwrap();
+        ws.send_frame(Opcode::Hello, flags::END_STREAM, Lane::Control, 0, &m1)
+            .await
+            .unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        hs.read_message(&r.payload).unwrap();
+        let mut sess = hs.into_transport().unwrap();
+
+        let bad_pop = encode_auth_with_pop(
+            &token.encode(),
+            &attacker_auth,
+            &sess.handshake_hash(),
+            token.token_id,
+        );
+        let seq = ws.next_seq();
+        let (h, ct) = sess
+            .seal_frame(
+                Opcode::Auth,
+                flags::END_STREAM,
+                Lane::Control,
+                0,
+                seq,
+                1,
+                &bad_pop,
+            )
+            .unwrap();
+        ws.send_raw_frame(&h, &ct).await.unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        assert_eq!(r.header.opcode, Opcode::Error);
+        let err =
+            ErrorPayload::decode(&sess.decrypt_frame(&r.header, &r.payload).unwrap()).unwrap();
+        assert_eq!(err.code, ErrorCode::AuthDenied);
+    }
+
+    // 4. Noise_IK Hello replay hits strike register (ReplayDetected)!
+    {
+        let mut hs = NoiseHandshake::new_ik_initiator(
+            StaticKeypair::generate(),
+            daemon.noise_pubkey,
+            b"ZEP/1",
+        );
+        let m1 = hs.write_message(b"replay-me").unwrap();
+
+        let mut ws1 = WsTransport::connect(daemon.wss_addr, "localhost", &daemon.cert.cert_der)
+            .await
+            .unwrap();
+        ws1.send_frame(Opcode::Hello, flags::END_STREAM, Lane::Control, 0, &m1)
+            .await
+            .unwrap();
+        let r1 = ws1.recv_frame().await.unwrap();
+        assert_eq!(r1.header.opcode, Opcode::Hello);
+
+        let mut ws2 = WsTransport::connect(daemon.wss_addr, "localhost", &daemon.cert.cert_der)
+            .await
+            .unwrap();
+        ws2.send_frame(Opcode::Hello, flags::END_STREAM, Lane::Control, 0, &m1)
+            .await
+            .unwrap();
+        let r2 = ws2.recv_frame().await.unwrap();
+        assert_eq!(r2.header.opcode, Opcode::Error);
+        let err = ErrorPayload::decode(&r2.payload).unwrap();
+        assert_eq!(err.code, ErrorCode::ReplayDetected);
+    }
+
+    // 5. Authenticated scoped session:
+    //    - CAP_INDEX only shows [READ, WRITE] (not SHELL!)
+    //    - CAP_SCHEMA for CAP_PC_SHELL returns ScopeDenied
+    //    - Reading `forbidden/secret.txt` returns ScopeDenied (path_prefixes enforced!)
+    //    - EXEC_DAG containing CAP_PC_WRITE triggers ApprovalReq (no DAG approval bypass!)
+    {
+        let mut ws = WsTransport::connect(daemon.wss_addr, "localhost", &daemon.cert.cert_der)
+            .await
+            .unwrap();
+        let mut hs = NoiseHandshake::new_ik_initiator(
+            StaticKeypair::generate(),
+            daemon.noise_pubkey,
+            b"ZEP/1",
+        );
+        let m1 = hs.write_message(b"hi").unwrap();
+        ws.send_frame(Opcode::Hello, flags::END_STREAM, Lane::Control, 0, &m1)
+            .await
+            .unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        hs.read_message(&r.payload).unwrap();
+        let mut sess = hs.into_transport().unwrap();
+
+        let pop = encode_auth_with_pop(
+            &token.encode(),
+            &client_auth,
+            &sess.handshake_hash(),
+            token.token_id,
+        );
+        let seq = ws.next_seq();
+        let (h, ct) = sess
+            .seal_frame(
+                Opcode::Auth,
+                flags::END_STREAM,
+                Lane::Control,
+                0,
+                seq,
+                1,
+                &pop,
+            )
+            .unwrap();
+        ws.send_raw_frame(&h, &ct).await.unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        assert_eq!(sess.decrypt_frame(&r.header, &r.payload).unwrap(), b"OK");
+
+        // Filtered CAP_INDEX
+        let seq = ws.next_seq();
+        let (h, ct) = sess
+            .seal_frame(
+                Opcode::CapIndex,
+                flags::END_STREAM | flags::CODEC_CANON,
+                Lane::Interactive,
+                1,
+                seq,
+                1,
+                &[],
+            )
+            .unwrap();
+        ws.send_raw_frame(&h, &ct).await.unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        let idx =
+            CapIndexPayload::decode_canon(&sess.decrypt_frame(&r.header, &r.payload).unwrap())
+                .unwrap();
+        assert_eq!(idx.entries.len(), 2);
+        let read_pin = idx
+            .entries
+            .iter()
+            .find(|e| e.cap_id == CAP_PC_READ)
+            .unwrap()
+            .schema_blake3;
+        let write_pin = idx
+            .entries
+            .iter()
+            .find(|e| e.cap_id == CAP_PC_WRITE)
+            .unwrap()
+            .schema_blake3;
+
+        // CAP_SCHEMA for unpermitted CAP_PC_SHELL -> ScopeDenied
+        let seq = ws.next_seq();
+        let (h, ct) = sess
+            .seal_frame(
+                Opcode::CapSchema,
+                flags::END_STREAM | flags::CODEC_CANON,
+                Lane::Interactive,
+                2,
+                seq,
+                1,
+                &CAP_PC_SHELL.to_le_bytes(),
+            )
+            .unwrap();
+        ws.send_raw_frame(&h, &ct).await.unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        assert_eq!(r.header.opcode, Opcode::Error);
+        let err =
+            ErrorPayload::decode(&sess.decrypt_frame(&r.header, &r.payload).unwrap()).unwrap();
+        assert_eq!(err.code, ErrorCode::ScopeDenied);
+
+        // Reading outside path_prefixes -> ScopeDenied
+        let bad_read = ExecRequest {
+            cap_id: CAP_PC_READ,
+            schema_blake3: read_pin,
+            idempotency_key: 1,
+            arg: b"forbidden/secret.txt".to_vec(),
+        }
+        .encode_canon();
+        let seq = ws.next_seq();
+        let (h, ct) = sess
+            .seal_frame(
+                Opcode::Exec,
+                flags::END_STREAM | flags::CODEC_CANON,
+                Lane::ToolCall,
+                3,
+                seq,
+                1,
+                &bad_read,
+            )
+            .unwrap();
+        ws.send_raw_frame(&h, &ct).await.unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        assert_eq!(r.header.opcode, Opcode::Error);
+        let err =
+            ErrorPayload::decode(&sess.decrypt_frame(&r.header, &r.payload).unwrap()).unwrap();
+        assert_eq!(err.code, ErrorCode::ScopeDenied);
+
+        // EXEC_DAG containing CAP_PC_WRITE MUST trigger ApprovalReq (no bypass!)
+        let dag = ExecDagRequest {
+            idempotency_key: 500,
+            steps: vec![
+                DagStep {
+                    cap_id: CAP_PC_READ,
+                    schema_blake3: read_pin,
+                    arg: b"allowed/ok.txt".to_vec(),
+                },
+                DagStep {
+                    cap_id: CAP_PC_WRITE,
+                    schema_blake3: write_pin,
+                    arg: zep_bridge::PcWriteArgs {
+                        path: "allowed/from_dag.txt".into(),
+                        content: "approved-dag-write".into(),
+                        cwd: String::new(),
+                    }
+                    .encode(),
+                },
+            ],
+        }
+        .encode_canon();
+        let seq = ws.next_seq();
+        let (h, ct) = sess
+            .seal_frame(
+                Opcode::ExecDag,
+                flags::END_STREAM | flags::BATCH_DAG | flags::CODEC_CANON,
+                Lane::ToolCall,
+                4,
+                seq,
+                1,
+                &dag,
+            )
+            .unwrap();
+        ws.send_raw_frame(&h, &ct).await.unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        assert_eq!(
+            r.header.opcode,
+            Opcode::ApprovalReq,
+            "EXEC_DAG must NOT bypass approval!"
+        );
+        let areq =
+            ApprovalReqPayload::decode_canon(&sess.decrypt_frame(&r.header, &r.payload).unwrap())
+                .unwrap();
+
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+        let aresp = sign_approval_bound(
+            &owner_approval,
+            &areq,
+            &daemon.manifest.server_id,
+            &sess.handshake_hash(),
+            true,
+            exp,
+        )
+        .encode_canon();
+        let seq = ws.next_seq();
+        let (h, ct) = sess
+            .seal_frame(
+                Opcode::ApprovalResp,
+                flags::END_STREAM | flags::CODEC_CANON,
+                Lane::Control,
+                4,
+                seq,
+                1,
+                &aresp,
+            )
+            .unwrap();
+        ws.send_raw_frame(&h, &ct).await.unwrap();
+        let r = ws.recv_frame().await.unwrap();
+        assert_eq!(r.header.opcode, Opcode::Result);
+        assert_eq!(
+            fs::read_to_string(sub_a.join("from_dag.txt")).unwrap(),
+            "approved-dag-write"
+        );
+    }
+
+    daemon.shutdown().await;
+}
+
 async fn run_client_flow<T: ZepTransport>(
     mut cli: T,
     server_noise_pub: [u8; 32],
-    token_bytes: &[u8],
+    server_id: &str,
+    root_dir: &std::path::Path,
+    client_auth: &AuthorityKeypair,
+    token: &CapabilityToken,
     owner_approval: &AuthorityKeypair,
 ) {
     // Noise_IK handshake
@@ -140,7 +567,13 @@ async fn run_client_flow<T: ZepTransport>(
     hs.read_message(&r.payload).unwrap();
     let mut sess = hs.into_transport().unwrap();
 
-    // AUTH with exchanged zep-cap token
+    // AUTH with Ed25519 Proof-of-Possession bound to Noise handshake_hash
+    let pop_bytes = encode_auth_with_pop(
+        &token.encode(),
+        client_auth,
+        &sess.handshake_hash(),
+        token.token_id,
+    );
     let seq = cli.next_seq();
     let (h, ct) = sess
         .seal_frame(
@@ -150,12 +583,30 @@ async fn run_client_flow<T: ZepTransport>(
             0,
             seq,
             1,
-            token_bytes,
+            &pop_bytes,
         )
         .unwrap();
     cli.send_raw_frame(&h, &ct).await.unwrap();
     let r = cli.recv_frame().await.unwrap();
     assert_eq!(sess.decrypt_frame(&r.header, &r.payload).unwrap(), b"OK");
+
+    // HEARTBEAT echo
+    let seq = cli.next_seq();
+    let (h, ct) = sess
+        .seal_frame(
+            Opcode::Heartbeat,
+            flags::END_STREAM,
+            Lane::Control,
+            0,
+            seq,
+            1,
+            b"ping4",
+        )
+        .unwrap();
+    cli.send_raw_frame(&h, &ct).await.unwrap();
+    let r = cli.recv_frame().await.unwrap();
+    assert_eq!(r.header.opcode, Opcode::Heartbeat);
+    assert_eq!(sess.decrypt_frame(&r.header, &r.payload).unwrap(), b"ping4");
 
     // CAP_INDEX via ZEP-Canon
     let seq = cli.next_seq();
@@ -193,7 +644,7 @@ async fn run_client_flow<T: ZepTransport>(
         .unwrap()
         .schema_blake3;
 
-    // EXEC pc_read over ZEP-Canon
+    // EXEC pc_read over ZEP-Canon (idempotency_key=1 persists to WAL)
     let exec_req = ExecRequest {
         cap_id: CAP_PC_READ,
         schema_blake3: read_pin,
@@ -219,11 +670,43 @@ async fn run_client_flow<T: ZepTransport>(
         ResultPayload::decode_canon(&sess.decrypt_frame(&r.header, &r.payload).unwrap()).unwrap();
     assert_eq!(res.body, b"hello-from-zepd-v4");
 
-    // SUBSCRIBE -> EVENT push verification
+    // RESUME(job_id=1, byte_offset=6) from WAL
+    let resume = ResumePayload {
+        job_id: 1,
+        byte_offset: 6,
+    }
+    .encode();
+    let seq = cli.next_seq();
+    let (h, ct) = sess
+        .seal_frame(
+            Opcode::Resume,
+            flags::END_STREAM | flags::CODEC_CANON,
+            Lane::BulkStream,
+            2,
+            seq,
+            1,
+            &resume,
+        )
+        .unwrap();
+    cli.send_raw_frame(&h, &ct).await.unwrap();
+    let r = cli.recv_frame().await.unwrap();
+    if r.header.opcode == Opcode::Result {
+        let rres = ResultPayload::decode_canon(&sess.decrypt_frame(&r.header, &r.payload).unwrap())
+            .unwrap();
+        assert_eq!(rres.body, b"from-zepd-v4");
+    } else {
+        // Subsequent sessions using another owner key get ScopeDenied on session 1's WAL job!
+        assert_eq!(r.header.opcode, Opcode::Error);
+        let err =
+            ErrorPayload::decode(&sess.decrypt_frame(&r.header, &r.payload).unwrap()).unwrap();
+        assert_eq!(err.code, ErrorCode::ScopeDenied);
+    }
+
+    // SUBSCRIBE -> EVENT push verification (authorized path inside token path_prefixes)
     let sub = SubscribePayload {
         sub_id: 5,
         unsubscribe: false,
-        uri: "file:///workspace/hello.txt".into(),
+        uri: format!("file://{}/hello.txt", root_dir.display()),
     }
     .encode_canon();
     let seq = cli.next_seq();
@@ -281,7 +764,7 @@ async fn run_client_flow<T: ZepTransport>(
         ResultPayload::decode_canon(&sess.decrypt_frame(&r.header, &r.payload).unwrap()).unwrap();
     assert!(String::from_utf8_lossy(&dag_res.body).contains("hello-from-zepd-v4"));
 
-    // Sensitive CAP_PC_WRITE triggers cryptographic APPROVAL_REQ -> owner signs APPROVAL_RESP -> executes!
+    // Sensitive CAP_PC_WRITE triggers session-bound APPROVAL_REQ -> owner signs -> executes!
     let write_args = zep_bridge::PcWriteArgs {
         path: "approved.txt".into(),
         content: "signed-by-owner".into(),
@@ -319,7 +802,15 @@ async fn run_client_flow<T: ZepTransport>(
         .unwrap()
         .as_secs()
         + 60;
-    let aresp = sign_approval(owner_approval, &areq, true, exp).encode_canon();
+    let aresp = sign_approval_bound(
+        owner_approval,
+        &areq,
+        server_id,
+        &sess.handshake_hash(),
+        true,
+        exp,
+    )
+    .encode_canon();
     let seq = cli.next_seq();
     let (h, ct) = sess
         .seal_frame(
@@ -370,7 +861,15 @@ async fn run_client_flow<T: ZepTransport>(
     let areq2 =
         ApprovalReqPayload::decode_canon(&sess.decrypt_frame(&r.header, &r.payload).unwrap())
             .unwrap();
-    let deny_resp = sign_approval(owner_approval, &areq2, false, exp).encode_canon();
+    let deny_resp = sign_approval_bound(
+        owner_approval,
+        &areq2,
+        server_id,
+        &sess.handshake_hash(),
+        false,
+        exp,
+    )
+    .encode_canon();
     let seq = cli.next_seq();
     let (h, ct) = sess
         .seal_frame(
@@ -405,4 +904,169 @@ async fn run_client_flow<T: ZepTransport>(
     cli.send_raw_frame(&h, &ct).await.unwrap();
     let _ = cli.recv_frame().await;
     let _ = cli.shutdown().await;
+}
+
+#[tokio::test]
+async fn zep_client_unified_e2e_over_quic_wss_shm_and_wal_resume() {
+    let base = std::env::temp_dir().join(format!(
+        "zep_client_e2e_{}_{}",
+        std::process::id(),
+        zep_sec::random_u64()
+    ));
+    let root = base.join("ws");
+    let wal_dir = base.join("wal");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("note.txt"), "unified-zep-client-ok").unwrap();
+
+    let mut cfg = DaemonConfig::local_ephemeral(root.clone(), "client-e2e-grant");
+    cfg.services_dir = None;
+    cfg.wal_dir = Some(wal_dir);
+    #[cfg(target_os = "linux")]
+    {
+        cfg.shm_socket_path = Some(base.join("zep_client.sock"));
+    }
+
+    let daemon = RunningDaemon::start(cfg).await.unwrap();
+    let base_url = format!("http://{}", daemon.http_addr);
+
+    // 1. Discover manifest via zep_net::fetch_well_known & verify Ed25519 signature
+    let manifest = zep_net::fetch_well_known(&base_url, None).await.unwrap();
+    manifest.verify_signature().unwrap();
+    let noise_pub = manifest.noise_pubkey_bytes().unwrap();
+
+    // 2. Requesting a prefix outside root must be rejected (403)
+    let holder = AuthorityKeypair::generate();
+    let bad_req = TokenExchangeRequest {
+        grant_type: "owner_grant".into(),
+        credential: "client-e2e-grant".into(),
+        subject_pubkey_hex: hex_encode(&holder.public_bytes()),
+        requested_caps: vec![1, CAP_PC_READ],
+        requested_prefixes: vec!["/etc".into()],
+        ttl_secs: Some(300),
+    };
+    assert!(zep_net::exchange_token_http(&base_url, &bad_req, None)
+        .await
+        .is_err());
+
+    // 3. Exchange valid token via zep_net::exchange_token_http
+    let tok_resp = zep_net::exchange_token_http(
+        &base_url,
+        &TokenExchangeRequest {
+            grant_type: "owner_grant".into(),
+            credential: "client-e2e-grant".into(),
+            subject_pubkey_hex: hex_encode(&holder.public_bytes()),
+            requested_caps: vec![1, CAP_PC_READ],
+            requested_prefixes: vec![],
+            ttl_secs: Some(300),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let tok_bytes = decode_hex_vec(&tok_resp.token_hex).unwrap();
+
+    // 4. Drive EVERY advertised transport via ZepClient::connect_uri
+    let mut tested_transports = 0usize;
+    for ep in &manifest.transports {
+        let mut client = zep_net::ZepClient::connect_uri(
+            &ep.uri,
+            noise_pub,
+            &holder,
+            &tok_bytes,
+            Some(&daemon.cert.cert_der),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(client.heartbeat(b"hi-client").await.unwrap(), b"hi-client");
+        let idx = client.cap_index().await.unwrap();
+        let read_entry = idx.entries.iter().find(|e| e.name == "pc_read").unwrap();
+        let schema = client.cap_schema(read_entry.cap_id).await.unwrap();
+        assert_eq!(schema.schema_blake3, read_entry.schema_blake3);
+
+        let res = client
+            .exec(
+                read_entry.cap_id,
+                read_entry.schema_blake3,
+                b"note.txt".to_vec(),
+                (tested_transports as u128) + 9001,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, 0);
+        assert!(String::from_utf8_lossy(&res.body).contains("unified-zep-client-ok"));
+
+        // Verify schema drift returns exact Wire(SchemaDrift)
+        let mut bad_pin = read_entry.schema_blake3;
+        bad_pin[0] ^= 0xFF;
+        let drift = client
+            .exec(read_entry.cap_id, bad_pin, b"note.txt".to_vec(), 9999)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            drift,
+            zep_net::NetError::Wire(ErrorCode::SchemaDrift)
+        ));
+
+        client.close().await.unwrap();
+        tested_transports += 1;
+    }
+    assert!(tested_transports >= 2);
+
+    // 5. Reconnect as SAME Ed25519 subject and RESUME WAL job_id=1 from byte_offset=8
+    let wss_uri = manifest
+        .transports
+        .iter()
+        .find(|t| t.uri.starts_with("zep+wss://"))
+        .unwrap()
+        .uri
+        .clone();
+    let mut reconn = zep_net::ZepClient::connect_uri(
+        &wss_uri,
+        noise_pub,
+        &holder,
+        &tok_bytes,
+        Some(&daemon.cert.cert_der),
+    )
+    .await
+    .unwrap();
+    let resumed = reconn.resume(1, 8).await.unwrap();
+    assert_eq!(resumed.status, 0);
+    assert!(String::from_utf8_lossy(&resumed.body).contains("zep-client-ok"));
+    reconn.close().await.unwrap();
+
+    // 6. Different Ed25519 subject must NOT be allowed to RESUME job_id=1
+    let other_holder = AuthorityKeypair::generate();
+    let other_tok = zep_net::exchange_token_http(
+        &base_url,
+        &TokenExchangeRequest {
+            grant_type: "owner_grant".into(),
+            credential: "client-e2e-grant".into(),
+            subject_pubkey_hex: hex_encode(&other_holder.public_bytes()),
+            requested_caps: vec![1, CAP_PC_READ],
+            requested_prefixes: vec![],
+            ttl_secs: Some(300),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let mut other_cli = zep_net::ZepClient::connect_uri(
+        &wss_uri,
+        noise_pub,
+        &other_holder,
+        &decode_hex_vec(&other_tok.token_hex).unwrap(),
+        Some(&daemon.cert.cert_der),
+    )
+    .await
+    .unwrap();
+    let snoop = other_cli.resume(1, 0).await.unwrap_err();
+    assert!(matches!(
+        snoop,
+        zep_net::NetError::Wire(ErrorCode::ScopeDenied)
+    ));
+    other_cli.close().await.unwrap();
+
+    daemon.shutdown().await;
+    let _ = fs::remove_dir_all(&base);
 }

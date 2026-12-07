@@ -75,9 +75,24 @@ impl McpInboundBridge {
         ])
     }
 
-    /// Processes one MCP JSON-RPC 2.0 request object and returns the JSON-RPC 2.0 response.
+    /// Processes one MCP JSON-RPC 2.0 request or notification.
+    /// Returns `None` for JSON-RPC 2.0 notifications (requests without `"id"`, e.g.
+    /// `notifications/initialized`) per the JSON-RPC 2.0 specification.
+    pub fn handle_jsonrpc_opt(&mut self, req: &Value) -> Option<Value> {
+        let Some(id) = req.get("id").cloned() else {
+            // Notification: MUST NOT emit a response.
+            return None;
+        };
+        Some(self.handle_jsonrpc_with_id(id, req))
+    }
+
+    /// Convenience wrapper for callers that only pass JSON-RPC requests with an `"id"`.
     pub fn handle_jsonrpc(&mut self, req: &Value) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
+        self.handle_jsonrpc_with_id(id, req)
+    }
+
+    fn handle_jsonrpc_with_id(&mut self, id: Value, req: &Value) -> Value {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -147,9 +162,12 @@ impl McpInboundBridge {
                 })
             }
             "zep_schema" => {
-                let Some(cap_id) = args.get("cap_id").and_then(Value::as_u64).map(|v| v as u32)
+                let Some(cap_id) = args
+                    .get("cap_id")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
                 else {
-                    return rpc_tool_error(id, "missing integer cap_id");
+                    return rpc_tool_error(id, "missing valid u32 cap_id");
                 };
                 match self.worker.registry().schema_response(cap_id) {
                     Ok(resp) => {
@@ -180,9 +198,12 @@ impl McpInboundBridge {
                 };
                 let mut steps = Vec::with_capacity(steps_arr.len());
                 for s in steps_arr {
-                    let Some(cap_id) = s.get("cap_id").and_then(Value::as_u64).map(|v| v as u32)
+                    let Some(cap_id) = s
+                        .get("cap_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
                     else {
-                        return rpc_tool_error(id, "step missing cap_id");
+                        return rpc_tool_error(id, "step missing valid u32 cap_id");
                     };
                     let Some(hash_hex) = s.get("schema_blake3").and_then(Value::as_str) else {
                         return rpc_tool_error(id, "step missing schema_blake3");
@@ -190,16 +211,13 @@ impl McpInboundBridge {
                     let Some(schema_blake3) = hex_decode_32(hash_hex) else {
                         return rpc_tool_error(id, "invalid 64-char hex schema_blake3");
                     };
-                    let arg = s
-                        .get("arg")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .as_bytes()
-                        .to_vec();
+                    let Some(arg_str) = s.get("arg").and_then(Value::as_str) else {
+                        return rpc_tool_error(id, "step arg must be a string");
+                    };
                     steps.push(DagStep {
                         cap_id,
                         schema_blake3,
-                        arg,
+                        arg: arg_str.as_bytes().to_vec(),
                     });
                 }
 

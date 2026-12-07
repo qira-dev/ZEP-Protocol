@@ -1,22 +1,30 @@
 #![forbid(unsafe_code)]
 
 use crate::CapRegistry;
-use std::collections::HashMap;
-use zep_wire::{ErrorCode, ExecDagRequest, ResultPayload};
+use std::collections::{HashMap, VecDeque};
+use zep_wire::{ErrorCode, ExecDagRequest, ResultPayload, MAX_FRAME_PAYLOAD};
 
 pub const MAX_DAG_STEPS: usize = 64;
 pub const DEFAULT_MAX_DAG_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DAG_DEDUP_ENTRIES: usize = 256;
+pub const MAX_DAG_DEDUP_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_RESOLVED_ARG_BYTES: usize = MAX_FRAME_PAYLOAD as usize;
 const PREV_TOKEN: &[u8] = b"$PREV";
+
+type DedupKey = (u128, [u8; 32]);
 
 /// Bounded server-side `EXEC_DAG` pipeline runner with:
 /// - BLAKE3 schema-hash pin verification per step
-/// - `$PREV` output-to-input piping across steps in 1 round-trip
+/// - `$PREV` output-to-input piping across steps in 1 round-trip (with expansion cap)
+/// - Post-`$PREV`-expansion authorization/approval gate hook
 /// - Hard step-count and output-byte limits
-/// - `idempotency_key` deduplication cache.
+/// - Bounded, content-hashed `idempotency_key` deduplication cache.
 #[derive(Debug)]
 pub struct DagRunner {
     max_output_bytes: usize,
-    dedup_cache: HashMap<u128, ResultPayload>,
+    dedup_cache: HashMap<DedupKey, ResultPayload>,
+    dedup_order: VecDeque<DedupKey>,
+    dedup_bytes: usize,
 }
 
 impl Default for DagRunner {
@@ -25,11 +33,26 @@ impl Default for DagRunner {
     }
 }
 
+fn hash_dag_steps(dag: &ExecDagRequest) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ZEP-DAG-V1");
+    h.update(&(dag.steps.len() as u64).to_le_bytes());
+    for step in &dag.steps {
+        h.update(&step.cap_id.to_le_bytes());
+        h.update(&step.schema_blake3);
+        h.update(&(step.arg.len() as u64).to_le_bytes());
+        h.update(&step.arg);
+    }
+    *h.finalize().as_bytes()
+}
+
 impl DagRunner {
     pub fn new(max_output_bytes: usize) -> Self {
         Self {
             max_output_bytes,
             dedup_cache: HashMap::new(),
+            dedup_order: VecDeque::new(),
+            dedup_bytes: 0,
         }
     }
 
@@ -37,14 +60,29 @@ impl DagRunner {
         &mut self,
         dag: &ExecDagRequest,
         registry: &CapRegistry,
-        mut exec_step: F,
+        exec_step: F,
     ) -> Result<ResultPayload, (ErrorCode, String)>
     where
         F: FnMut(u32, &[u8]) -> Result<Vec<u8>, String>,
     {
-        if let Some(cached) = self.dedup_cache.get(&dag.idempotency_key) {
-            return Ok(cached.clone());
-        }
+        self.execute_with_gate(dag, registry, |_, _, _| Ok(()), exec_step)
+    }
+
+    /// Executes a DAG while invoking `gate(step_idx, cap_id, resolved_arg)` on the
+    /// **post-`$PREV`-expanded** argument immediately before each step executes.
+    pub fn execute_with_gate<G, F>(
+        &mut self,
+        dag: &ExecDagRequest,
+        registry: &CapRegistry,
+        mut gate: G,
+        mut exec_step: F,
+    ) -> Result<ResultPayload, (ErrorCode, String)>
+    where
+        G: FnMut(usize, u32, &[u8]) -> Result<(), (ErrorCode, String)>,
+        F: FnMut(u32, &[u8]) -> Result<Vec<u8>, String>,
+    {
+        // Always validate step count & schema pins BEFORE checking dedup_cache so a drifted
+        // pin or malformed retry can never bypass verification via a cached response.
         if dag.steps.is_empty() || dag.steps.len() > MAX_DAG_STEPS {
             return Err((
                 ErrorCode::DecodeError,
@@ -54,25 +92,44 @@ impl DagRunner {
                 ),
             ));
         }
+        for (idx, step) in dag.steps.iter().enumerate() {
+            if let Err(code) = registry.verify_pin(step.cap_id, &step.schema_blake3) {
+                return Err((code, format!("step {idx} schema pin mismatch")));
+            }
+        }
+
+        let cache_key = if dag.idempotency_key != 0 {
+            let key = (dag.idempotency_key, hash_dag_steps(dag));
+            if let Some(cached) = self.dedup_cache.get(&key) {
+                return Ok(cached.clone());
+            }
+            Some(key)
+        } else {
+            None
+        };
 
         let mut combined = Vec::new();
         let mut prev_out: Vec<u8> = Vec::new();
 
         for (idx, step) in dag.steps.iter().enumerate() {
-            if let Err(code) = registry.verify_pin(step.cap_id, &step.schema_blake3) {
-                return Err((code, format!("step {idx} schema pin mismatch")));
-            }
-            let resolved_arg = substitute_prev(&step.arg, &prev_out);
+            let resolved_arg = substitute_prev(&step.arg, &prev_out, MAX_RESOLVED_ARG_BYTES)?;
+            gate(idx, step.cap_id, &resolved_arg)?;
             let out = exec_step(step.cap_id, &resolved_arg)
                 .map_err(|msg| (ErrorCode::ExecFailed, format!("step {idx} failed: {msg}")))?;
 
+            let out_len_u32 = u32::try_from(out.len()).map_err(|_| {
+                (
+                    ErrorCode::PayloadTooLarge,
+                    "dag step output exceeds u32::MAX".to_owned(),
+                )
+            })?;
             if combined.len().saturating_add(4 + out.len()) > self.max_output_bytes {
                 return Err((
                     ErrorCode::PayloadTooLarge,
                     format!("dag output exceeded {} bytes", self.max_output_bytes),
                 ));
             }
-            combined.extend_from_slice(&(out.len() as u32).to_le_bytes());
+            combined.extend_from_slice(&out_len_u32.to_le_bytes());
             combined.extend_from_slice(&out);
             prev_out = out;
         }
@@ -81,30 +138,86 @@ impl DagRunner {
             status: 0,
             body: combined,
         };
-        self.dedup_cache.insert(dag.idempotency_key, result.clone());
+        if let Some(key) = cache_key {
+            self.insert_cache(key, result.clone());
+        }
         Ok(result)
+    }
+
+    fn insert_cache(&mut self, key: DedupKey, val: ResultPayload) {
+        let entry_bytes = val.body.len();
+        if entry_bytes > MAX_DAG_DEDUP_BYTES {
+            return;
+        }
+        while !self.dedup_order.is_empty()
+            && (self.dedup_cache.len() >= MAX_DAG_DEDUP_ENTRIES
+                || self.dedup_bytes.saturating_add(entry_bytes) > MAX_DAG_DEDUP_BYTES)
+        {
+            if let Some(oldest) = self.dedup_order.pop_front() {
+                if let Some(removed) = self.dedup_cache.remove(&oldest) {
+                    self.dedup_bytes = self.dedup_bytes.saturating_sub(removed.body.len());
+                }
+            }
+        }
+        self.dedup_bytes = self.dedup_bytes.saturating_add(entry_bytes);
+        self.dedup_cache.insert(key, val);
+        self.dedup_order.push_back(key);
     }
 }
 
-fn substitute_prev(arg: &[u8], prev: &[u8]) -> Vec<u8> {
+fn substitute_prev(
+    arg: &[u8],
+    prev: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, (ErrorCode, String)> {
     if arg == PREV_TOKEN {
-        return prev.to_vec();
+        if prev.len() > max_bytes {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                format!("$PREV expansion exceeds {max_bytes} bytes"),
+            ));
+        }
+        return Ok(prev.to_vec());
     }
     if arg.len() < PREV_TOKEN.len() {
-        return arg.to_vec();
+        if arg.len() > max_bytes {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                format!("step arg exceeds {max_bytes} bytes"),
+            ));
+        }
+        return Ok(arg.to_vec());
     }
-    let mut out = Vec::with_capacity(arg.len());
+    let mut out = Vec::with_capacity(arg.len().min(max_bytes));
     let mut i = 0;
     while i < arg.len() {
         if i + PREV_TOKEN.len() <= arg.len() && &arg[i..i + PREV_TOKEN.len()] == PREV_TOKEN {
+            let next_len = out.len().checked_add(prev.len()).ok_or_else(|| {
+                (
+                    ErrorCode::PayloadTooLarge,
+                    "$PREV expansion overflow".to_owned(),
+                )
+            })?;
+            if next_len > max_bytes {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    format!("$PREV expansion exceeded {max_bytes} bytes"),
+                ));
+            }
             out.extend_from_slice(prev);
             i += PREV_TOKEN.len();
         } else {
+            if out.len() >= max_bytes {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    format!("$PREV expansion exceeded {max_bytes} bytes"),
+                ));
+            }
             out.push(arg[i]);
             i += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -158,5 +271,94 @@ mod tests {
         assert_eq!(exec_calls, 2);
         assert_eq!(res1, res2);
         assert!(res1.body.windows(9).any(|w| w == b"OUT:HELLO"));
+    }
+
+    #[test]
+    fn audit_regression_prev_expansion_bomb_and_cross_dag_dedup() {
+        let mut reg = CapRegistry::new();
+        let h1 = reg.register(1, "gen", "t", b"s1".to_vec());
+        let h2 = reg.register(2, "sink", "t", b"s2".to_vec());
+        let mut runner = DagRunner::default();
+
+        // 1) Cross-DAG dedup key collision must NOT return cached output from a different DAG.
+        let dag_a = ExecDagRequest {
+            idempotency_key: 42,
+            steps: vec![DagStep {
+                cap_id: 1,
+                schema_blake3: h1,
+                arg: b"alpha".to_vec(),
+            }],
+        };
+        let dag_b = ExecDagRequest {
+            idempotency_key: 42,
+            steps: vec![DagStep {
+                cap_id: 1,
+                schema_blake3: h1,
+                arg: b"beta".to_vec(),
+            }],
+        };
+        let ra = runner.execute(&dag_a, &reg, |_, a| Ok(a.to_vec())).unwrap();
+        let rb = runner.execute(&dag_b, &reg, |_, a| Ok(a.to_vec())).unwrap();
+        assert_ne!(ra.body, rb.body);
+
+        // 2) $PREV amplification bomb exceeding MAX_RESOLVED_ARG_BYTES must fail cleanly.
+        let bomb_arg = b"$PREV".repeat(100);
+        let bomb_dag = ExecDagRequest {
+            idempotency_key: 43,
+            steps: vec![
+                DagStep {
+                    cap_id: 1,
+                    schema_blake3: h1,
+                    arg: b"x".to_vec(),
+                },
+                DagStep {
+                    cap_id: 2,
+                    schema_blake3: h2,
+                    arg: bomb_arg,
+                },
+            ],
+        };
+        let err = runner
+            .execute(&bomb_dag, &reg, |cap, _| {
+                if cap == 1 {
+                    Ok(vec![b'A'; 512 * 1024]) // 512 KiB * 100 = 50 MiB > 16 MiB cap
+                } else {
+                    Ok(vec![])
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err.0, ErrorCode::PayloadTooLarge);
+
+        // 3) execute_with_gate observes post-$PREV-expanded bytes.
+        let mut seen_resolved = Vec::new();
+        let gated_dag = ExecDagRequest {
+            idempotency_key: 0,
+            steps: vec![
+                DagStep {
+                    cap_id: 1,
+                    schema_blake3: h1,
+                    arg: b"secret".to_vec(),
+                },
+                DagStep {
+                    cap_id: 2,
+                    schema_blake3: h2,
+                    arg: b"RUN:$PREV".to_vec(),
+                },
+            ],
+        };
+        runner
+            .execute_with_gate(
+                &gated_dag,
+                &reg,
+                |idx, _, arg| {
+                    if idx == 1 {
+                        seen_resolved = arg.to_vec();
+                    }
+                    Ok(())
+                },
+                |_, a| Ok(a.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(seen_resolved, b"RUN:secret");
     }
 }

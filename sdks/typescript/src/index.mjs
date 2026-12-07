@@ -20,6 +20,7 @@ export const Flags = Object.freeze({
   BATCH_DAG: 0x10,
   SLAB: 0x20,
   CODEC_CANON: 0x40,
+  TYPED_RESULT: 0x80,
 });
 
 export const Opcode = Object.freeze({
@@ -121,18 +122,36 @@ export function crc32c(bytes) {
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
+function assertUintRange(v, max, name) {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > max) {
+    throw new RangeError(`${name} must be an integer in 0..${max}, got ${v}`);
+  }
+  return v;
+}
+
+function assertBigUintRange(v, max, name) {
+  const big = typeof v === "bigint" ? v : BigInt(assertUintRange(v, Number.MAX_SAFE_INTEGER, name));
+  if (big < 0n || big > max) {
+    throw new RangeError(`${name} out of unsigned range`);
+  }
+  return big;
+}
+
+const MAX_U64 = (1n << 64n) - 1n;
+const MAX_U128 = (1n << 128n) - 1n;
+
 export function encodeFrameHeader(h) {
   const buf = new Uint8Array(HEADER_SIZE);
   const view = new DataView(buf.buffer);
   buf.set(MAGIC, 0);
-  buf[4] = (h.version ?? ZEP_VERSION) & 0xff;
-  buf[5] = h.opcode & 0xff;
-  buf[6] = h.flags & 0xff;
-  buf[7] = h.lane & 0xff;
-  view.setUint32(8, h.streamId >>> 0, true);
-  view.setUint32(12, h.payloadLen >>> 0, true);
-  view.setBigUint64(16, BigInt(h.seq), true);
-  view.setUint32(24, h.epoch >>> 0, true);
+  buf[4] = assertUintRange(h.version ?? ZEP_VERSION, 0xff, "version");
+  buf[5] = assertUintRange(h.opcode, 0xff, "opcode");
+  buf[6] = assertUintRange(h.flags, 0xff, "flags");
+  buf[7] = assertUintRange(h.lane, 0xff, "lane");
+  view.setUint32(8, assertUintRange(h.streamId, 0xffffffff, "streamId"), true);
+  view.setUint32(12, assertUintRange(h.payloadLen, 0xffffffff, "payloadLen"), true);
+  view.setBigUint64(16, assertBigUintRange(h.seq, MAX_U64, "seq"), true);
+  view.setUint32(24, assertUintRange(h.epoch, 0xffffffff, "epoch"), true);
   const crc = crc32c(buf.subarray(0, 28));
   view.setUint32(28, crc, true);
   return buf;
@@ -164,6 +183,12 @@ export function decodeFrameHeader(buf, maxPayload = MAX_FRAME_PAYLOAD) {
     throw new ZepWireError(ErrorCode.INVALID_OPCODE);
   }
   const flags = buf[6];
+  if (
+    (flags & Flags.SLAB) !== 0 &&
+    ((flags & Flags.E2EE) !== 0 || (flags & Flags.COMPRESSED_ZSTD) !== 0)
+  ) {
+    throw new ZepWireError(ErrorCode.DECODE_ERROR, "conflicting SLAB flags");
+  }
   const lane = buf[7];
   if (lane > 3) {
     throw new ZepWireError(ErrorCode.INVALID_LANE);
@@ -188,25 +213,25 @@ class CanonWriter {
     this.total += u8.length;
   }
   u8(v) {
-    this.pushRaw(new Uint8Array([v & 0xff]));
+    this.pushRaw(new Uint8Array([assertUintRange(v, 0xff, "u8")]));
   }
   u16(v) {
     const b = new Uint8Array(2);
-    new DataView(b.buffer).setUint16(0, v & 0xffff, true);
+    new DataView(b.buffer).setUint16(0, assertUintRange(v, 0xffff, "u16"), true);
     this.pushRaw(b);
   }
   u32(v) {
     const b = new Uint8Array(4);
-    new DataView(b.buffer).setUint32(0, v >>> 0, true);
+    new DataView(b.buffer).setUint32(0, assertUintRange(v, 0xffffffff, "u32"), true);
     this.pushRaw(b);
   }
   u64(v) {
     const b = new Uint8Array(8);
-    new DataView(b.buffer).setBigUint64(0, BigInt(v), true);
+    new DataView(b.buffer).setBigUint64(0, assertBigUintRange(v, MAX_U64, "u64"), true);
     this.pushRaw(b);
   }
   u128(v) {
-    const big = BigInt(v);
+    const big = assertBigUintRange(v, MAX_U128, "u128");
     const b = new Uint8Array(16);
     const dv = new DataView(b.buffer);
     dv.setBigUint64(0, big & 0xffffffffffffffffn, true);
@@ -221,7 +246,14 @@ class CanonWriter {
   }
   str(s) {
     const raw = textEncoder.encode(s);
-    const len = Math.min(raw.length, 0xffff);
+    let len = raw.length;
+    if (len > 0xffff) {
+      // Truncate cleanly on a UTF-8 codepoint boundary (never split continuation bytes).
+      len = 0xffff;
+      while (len > 0 && (raw[len] & 0xc0) === 0x80) {
+        len--;
+      }
+    }
     this.u16(len);
     this.pushRaw(raw.subarray(0, len));
   }
@@ -439,7 +471,10 @@ export function decodeTypedResultCanon(buf) {
     if (slabFlag > 1) {
       throw new ZepWireError(ErrorCode.DECODE_ERROR);
     }
-    r.u8(); // reserved
+    const reserved = r.u8();
+    if (reserved !== 0) {
+      throw new ZepWireError(ErrorCode.DECODE_ERROR, "non-zero reserved byte");
+    }
     const data = r.bytes();
     if (slabFlag === 1 && data.length !== SLAB_DESCRIPTOR_LEN) {
       throw new ZepWireError(ErrorCode.DECODE_ERROR);
@@ -567,28 +602,151 @@ export function decodeApprovalRespCanon(buf) {
   };
 }
 
-export async function discoverWellKnown(baseUrl) {
-  const clean = baseUrl.replace(/\/+$/, "");
+const VALID_ERROR_CODES = new Set(Object.values(ErrorCode));
+const MAX_HTTP_DISCOVERY_BYTES = 1024 * 1024;
+
+export function encodeErrorPayload(err) {
+  const w = new CanonWriter();
+  w.u16(err.code);
+  w.str(err.message);
+  return w.finish();
+}
+
+export function decodeErrorPayload(buf) {
+  const r = new CanonReader(buf);
+  const code = r.u16();
+  if (!VALID_ERROR_CODES.has(code)) {
+    throw new ZepWireError(ErrorCode.DECODE_ERROR, "unknown error code");
+  }
+  const message = r.str();
+  r.finish();
+  return { code, message };
+}
+
+export function encodeWindowUpdate(upd) {
+  const w = new CanonWriter();
+  w.u32(upd.streamId);
+  w.u32(upd.creditDelta);
+  return w.finish();
+}
+
+export function decodeWindowUpdate(buf) {
+  if (!(buf instanceof Uint8Array) || buf.length !== 8) {
+    throw new ZepWireError(ErrorCode.DECODE_ERROR);
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, 8);
+  return {
+    streamId: dv.getUint32(0, true),
+    creditDelta: dv.getUint32(4, true),
+  };
+}
+
+export function encodeResumePayload(req) {
+  const w = new CanonWriter();
+  w.u64(req.jobId);
+  w.u64(req.byteOffset);
+  return w.finish();
+}
+
+export function decodeResumePayload(buf) {
+  if (!(buf instanceof Uint8Array) || buf.length !== 16) {
+    throw new ZepWireError(ErrorCode.DECODE_ERROR);
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, 16);
+  return {
+    jobId: dv.getBigUint64(0, true),
+    byteOffset: dv.getBigUint64(8, true),
+  };
+}
+
+export function encodeSlabDescriptor(desc) {
+  const w = new CanonWriter();
+  w.u64(desc.length);
+  w.hash32(desc.blake3);
+  return w.finish();
+}
+
+export function decodeSlabDescriptor(buf) {
+  if (!(buf instanceof Uint8Array) || buf.length !== SLAB_DESCRIPTOR_LEN) {
+    throw new ZepWireError(ErrorCode.DECODE_ERROR);
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, SLAB_DESCRIPTOR_LEN);
+  return {
+    length: dv.getBigUint64(0, true),
+    blake3: new Uint8Array(buf.subarray(8, 40)),
+  };
+}
+
+export function packBinaryFrame(header, payload) {
+  if (!(payload instanceof Uint8Array)) {
+    throw new TypeError("payload must be a Uint8Array");
+  }
+  const hdrBytes = encodeFrameHeader({ ...header, payloadLen: payload.length });
+  const out = new Uint8Array(HEADER_SIZE + payload.length);
+  out.set(hdrBytes, 0);
+  out.set(payload, HEADER_SIZE);
+  return out;
+}
+
+export function unpackBinaryFrame(buf, maxPayload = MAX_FRAME_PAYLOAD) {
+  const header = decodeFrameHeader(buf, maxPayload);
+  if (buf.length !== HEADER_SIZE + header.payloadLen) {
+    throw new ZepWireError(ErrorCode.DECODE_ERROR, "frame payload length mismatch");
+  }
+  return {
+    header,
+    payload: new Uint8Array(buf.subarray(HEADER_SIZE)),
+  };
+}
+
+function validateHttpUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new TypeError(`invalid URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new TypeError(`unsupported URL scheme '${parsed.protocol}' (only http/https allowed)`);
+  }
+  return rawUrl;
+}
+
+async function readBoundedJson(resp, label) {
+  const text = await resp.text();
+  if (text.length > MAX_HTTP_DISCOVERY_BYTES) {
+    throw new Error(`${label} response exceeded 1 MiB safety limit`);
+  }
+  return JSON.parse(text);
+}
+
+export async function discoverWellKnown(baseUrl, timeoutMs = 5000) {
+  const clean = validateHttpUrl(baseUrl.replace(/\/+$/, ""));
   const url = clean.endsWith("/.well-known/zep.json")
     ? clean
     : `${clean}/.well-known/zep.json`;
-  const resp = await fetch(url);
+  const resp = await fetch(url, {
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (!resp.ok) {
     throw new Error(`ZEP discovery failed (${resp.status}) at ${url}`);
   }
-  return await resp.json();
+  return await readBoundedJson(resp, "ZEP discovery");
 }
 
-export async function exchangeToken(baseUrl, request) {
-  const clean = baseUrl.replace(/\/+$/, "");
+export async function exchangeToken(baseUrl, request, timeoutMs = 5000) {
+  const clean = validateHttpUrl(baseUrl.replace(/\/+$/, ""));
   const url = clean.endsWith("/zep/token") ? clean : `${clean}/zep/token`;
   const resp = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!resp.ok) {
     throw new Error(`ZEP token exchange failed (${resp.status}) at ${url}`);
   }
-  return await resp.json();
+  return await readBoundedJson(resp, "ZEP token exchange");
 }

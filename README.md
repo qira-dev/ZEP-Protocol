@@ -1,188 +1,230 @@
 <div align="center">
 
-<img alt="ZEP Protocol" src="assets/logo.png" width="124">
+<img alt="ZEP Protocol" src="assets/logo.png" width="120">
 
-<h1>ZEP Protocol</h1>
+<h1>ZEP — Zero-copy Execution Protocol</h1>
 
-**Zero-Copy Execution Protocol (`v5.0.0`) — OS-Independent Binary Execution Protocol Standard, Hardened E2EE Daemon, Zero-MCP LLM Runtime & Polyglot SDKs for AI Agents**
+**An open, OS-independent binary execution protocol for AI agents — combining 32-byte zero-copy framing, end-to-end encryption, offline-attenuated capability security, multimodal streaming, and direct multi-provider LLM execution.**
 
-*An open, OS-independent, transport-agnostic, language-agnostic, LLM-provider-agnostic binary execution protocol engineered as a complete standalone replacement for MCP and UTCP—combining a 32-byte wire frame, cross-language `ZEP-Canon` + `rkyv` zero-copy codecs, typed multimodal parts, `F_SEAL_WRITE` immutable slabs, strict TLS 1.3 + `Noise_IK`/`Noise_XX` E2EE, `ZPOP` Proof-of-Possession Ed25519 tokens, `ZEP-APPROVAL-V2` session-bound Human-in-the-Loop approval, live Pub/Sub, Ed25519-signed `/.well-known/zep.json` discovery, direct zero-MCP LLM drivers (Gemini, Anthropic, OpenAI, Ollama), and official Rust, Python, TypeScript, and C11 SDKs.*
-
-[![Spec](https://img.shields.io/badge/Spec-ZEP_v5.0.0-0EA5E9.svg)](spec/SPEC.md)
+[![Release](https://img.shields.io/github/v/release/qira-dev/ZEP-Protocol?color=0EA5E9&label=Release)](https://github.com/qira-dev/ZEP-Protocol/releases/latest)
 [![CI](https://github.com/qira-dev/ZEP-Protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/qira-dev/ZEP-Protocol/actions/workflows/ci.yml)
+[![Specification](https://img.shields.io/badge/Spec-Wire_v1-6366F1.svg)](spec/SPEC.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Transports](https://img.shields.io/badge/Bindings-QUIC_TLS1.3_%7C_WSS_%7C_SHM-6366F1.svg)](#transport-bindings)
-[![Crypto](https://img.shields.io/badge/Security-Noise__IK_%7C_ZPOP_%7C_Ed25519_%7C_BLAKE3-10B981.svg)](spec/SPEC.md#4-cryptography-capability-tokens--human-in-the-loop-approval)
-[![Polyglot](https://img.shields.io/badge/SDKs-Rust_%7C_Python_%7C_TypeScript_%7C_C11-8B5CF6.svg)](#polyglot-sdks--c-abi-libzep)
+[![Security](https://img.shields.io/badge/Crypto-TLS1.3_%7C_Noise__IK_%7C_ZPOP_%7C_BLAKE3-10B981.svg)](SECURITY.md)
+[![SDKs](https://img.shields.io/badge/SDKs-Rust_%7C_Python_%7C_TypeScript_%7C_C11-8B5CF6.svg)](#polyglot-sdks--c11-abi)
 
-[**Specification (v5.0.0)**](spec/SPEC.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**CLI & Daemon Guide**](docs/CLI_AND_DAEMON_GUIDE.md) · [**16-Point Conformance**](spec/CONFORMANCE.md) · [**Threat Model**](docs/THREAT_MODEL.md) · [**Security**](SECURITY.md) · [**Benchmarks**](#reference-implementation-benchmarks)
+[**Why ZEP**](#why-zep) · [**Protocol Architecture**](#protocol-architecture) · [**Session Lifecycle**](#end-to-end-session--security-lifecycle) · [**Wire Specification**](#wire-format--opcodes) · [**System Structure**](#system--repository-structure) · [**Benchmarks**](#benchmarks) · [**Quickstart**](#quickstart)
 
 </div>
 
 ---
 
-## Documentation Hub
+## Why ZEP?
 
-| Document | Purpose |
+Modern AI agent tooling relies primarily on text-based JSON-RPC protocols (**MCP**) or ad-hoc HTTP/CLI wrappers (**UTCP**). Those designs break down in production agent systems across five fundamental dimensions:
+
+| Bottleneck in Text-Based Agent Protocols | How ZEP Solves It at the Protocol Layer |
 | :--- | :--- |
-| [**`spec/SPEC.md`**](spec/SPEC.md) | Normative ZEP `v5.0.0` wire specification (32B header, 19 opcodes, `ZEP-Canon` + `TlvExtension`, `Noise_IK`/`XX`, `ZPOP`, `ZEP-APPROVAL-V2`, discovery) |
-| [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) | Deep system structure: 11-crate dependency graph, OS-independence boundary, end-to-end trust sequence, and `unsafe` containment |
-| [**`docs/CLI_AND_DAEMON_GUIDE.md`**](docs/CLI_AND_DAEMON_GUIDE.md) | Complete operational guide for `zep`, `zepd`, remote QUIC/WSS/SHM execution, token attenuation, remote `zep chat`, and Cloudflare Tunnel deployment |
-| [**`spec/CONFORMANCE.md`**](spec/CONFORMANCE.md) | 16-point local + 8-point remote conformance checklist verified against 13 golden binary test vectors |
-| [**`docs/THREAT_MODEL.md`**](docs/THREAT_MODEL.md) | Threat matrix (`T1`–`T11`) covering SHM TOCTOU, rug pulls, `ZPOP`, 0-RTT replay, `$PREV` approval TOCTOU, HTTP smuggling, and honest tradeoffs |
-| [**`SECURITY.md`**](SECURITY.md) | Cryptographic guarantees, exact `unsafe` boundary, and responsible vulnerability disclosure policy |
-| [**`CHANGELOG.md`**](CHANGELOG.md) | Complete release history (`v2.1.0` → `v3.1.0` → `v4.0.0` → **`v5.0.0`**) |
-
----
-
-## What Is ZEP v5.0?
-
-**ZEP (Zero-copy Execution Protocol)** is an open, **100% OS-independent** binary protocol standard for communication between AI hosts/agents and tool providers—engineered from the ground up to replace text-bound JSON-RPC protocols (**MCP**) and stateless HTTP/CLI manifests (**UTCP**) across every LLM provider, every programming language, and every operating system.
-
-This repository delivers the complete, adversarially audited **`v5.0.0`** stack:
-1. **Formal Protocol Standard & Golden Test Vectors (`v5.0.0`)** — [`spec/SPEC.md`](spec/SPEC.md), [`spec/CONFORMANCE.md`](spec/CONFORMANCE.md), and 13 normative binary fixtures in [`spec/vectors/`](spec/vectors/) verified byte-for-byte across Rust, Python, TypeScript/Node.js, and C11.
-2. **Non-Optional Cryptographic Trust (`zep-sec`, 0 `cargo audit` advisories)** — Strict TLS 1.3-only transport, `Noise_IK`/`Noise_XX` E2EE with `NoiseIkStrikeRegister` 0-RTT anti-replay, `ed25519-dalek`/`x25519-dalek 3.0`, mandatory **`ZPOP` Proof-of-Possession** binding `zep-cap` tokens to the active Noise handshake, constant-time `BLAKE3` schema pinning, and single-use **`ZEP-APPROVAL-V2`** session-bound Human-in-the-Loop approvals.
-3. **Standalone Multi-Transport Daemon (`zepd`) & Unified Remote Client (`ZepClient`)** — Serves Ed25519-signed `GET /.well-known/zep.json`, loopback-only brute-force-limited `POST /zep/token`, `$XDG_RUNTIME_DIR/zep/services.d`, `zep+quic://`, `zep+wss://`, and Linux `zep+shm://` (`0600` + `SO_PEERCRED`), paired with a single `zep_net::ZepClient` speaking all three transports + TLS 1.3 HTTPS discovery.
-4. **Zero-MCP Direct LLM Runtime (`zep-llm`)** — Connects **Gemini**, **Anthropic Claude**, **OpenAI**, and **Ollama/vLLM** directly to local or remote ZEP capabilities with fail-closed approval gating, parallel tool-result batching, auto Direct-vs-Progressive disclosure (`>85%` token savings at 50 tools), and native multimodal binary pass-through (PNG/JPEG/WEBP/PDF/WAV).
-5. **Polyglot SDKs & Native C-ABI (`libzep`)** — Official zero-dependency **Python** (`sdks/python/`, pure `ZEP-Canon` + `ZepNativeWorker` + live `ZepRemoteClient` over QUIC/WSS/SHM), **TypeScript/Node.js** (`sdks/typescript/`), and **C11** (`crates/zep-ffi/include/zep.h`, continuously verified under **ASAN + UBSAN**).
-6. **Optional Day-1 Compatibility Bridge (`zep-bridge`)** — 3-tool MCP inbound adapter for legacy MCP hosts + MCP/UTCP outbound importers + 13 native sandboxed `PC Control` tools.
+| **1. LLM Context Token Bloat** — Dumping 50+ verbose JSON tool schemas into every prompt wastes thousands of tokens per turn. | **Progressive Capability Discovery (`CAP_INDEX` / `CAP_SCHEMA`) + `EXEC_DAG`:** Compact binary capability digests + server-side `$PREV` multi-step batching cut 50-tool prompt overhead by **90.2%** and collapse multi-turn chains into 1 round-trip. |
+| **2. Binary / Multimodal Inflation** — Screenshots, PDFs, audio, and Arrow tables are Base64-encoded inside JSON (+33% size, high CPU/GC overhead). | **Typed Multimodal Framing (`MediaType`) & Immutable Slabs:** Raw binary payloads (`PNG`, `JPEG`, `WEBP`, `PDF`, `WAV`, `Arrow IPC`) travel directly inside framed binary slices (+0.003–0.011% overhead) or zero-copy `F_SEAL_WRITE` memory slabs (**1.60+ GiB/s**). |
+| **3. Tool Poisoning & Rug Pulls** — Remote servers can silently mutate tool descriptions or parameters after initial user consent. | **Mandatory Constant-Time `BLAKE3` Schema Pinning:** Every `EXEC` and `EXEC_DAG` step carries `BLAKE3(canonical_schema)`. A 1-bit drift immediately aborts execution with `SchemaDrift(9)`. |
+| **4. Over-Privileged & Replayable Tokens** — Static bearer tokens grant broad host access and can be replayed if intercepted. | **Offline-Attenuated `zep-cap` + `ZPOP` Proof-of-Possession:** Ed25519 capability tokens narrow `cap_ids`, canonical paths, timeouts, rate limits, and expiry offline—and `Opcode::Auth` cryptographically binds each token to the active `Noise_IK` handshake hash. |
+| **5. Unverified Destructive Actions & Fragile Streams** — Approvals are UI-only conventions; dropped connections lose in-flight work. | **Cryptographic `ZEP-APPROVAL-V2` + `JobWal` `RESUME`:** Sensitive calls pause for a single-use, session-bound Ed25519 owner signature over post-`$PREV`-expanded arguments; credit flow control (`WINDOW_UPDATE`) and disk WAL enable byte-exact recovery. |
 
 ---
 
 ## Protocol Architecture
 
+ZEP is **100% OS-independent and language-independent** at the protocol layer. Every client and server—in Rust, Python, TypeScript/Node.js, Go, or C/C++—exchanges identical binary frames across a strict 5-layer stack:
+
 ```mermaid
 flowchart TB
-    subgraph Layer4["LLM Providers & Polyglot Clients (Zero MCP Required)"]
-        L1["Direct LLM Runtime (zep-llm)\nGemini · Anthropic Claude · OpenAI · Ollama\nLocal PcNativeWorker OR Remote ZepClient"]
-        L2["Polyglot SDKs\nRust · Python (ZepRemoteClient + libzep) · TypeScript/Node · C11"]
-        L3["Optional Legacy Bridge (zep-bridge)\n3-Tool MCP Adapter · MCP/UTCP Importers"]
+    subgraph L5["Layer 5 — Application, LLM & Polyglot Clients"]
+        A1["Direct Zero-MCP LLM Runtime (zep-llm)\nGemini · Anthropic Claude · OpenAI · Ollama/vLLM"]
+        A2["Polyglot SDKs & Native C11 ABI\nRust · Python (ZepRemoteClient) · TypeScript · C/C++"]
+        A3["Optional Legacy Bridge (zep-bridge)\n3-Tool MCP Inbound · MCP/UTCP Importers"]
     end
 
-    subgraph Layer3["ZEP v5.0.0 Protocol Core (100% OS- & Language-Agnostic)"]
-        P1["Signed Discovery & Capabilities\n/.well-known/zep.json (Ed25519) · CAP_INDEX · CAP_SCHEMA · EXEC_DAG ($PREV)"]
-        P2["Typed Multimodal & Live Events\nMediaType (PNG/PDF/WAV/Arrow) · PROGRESS · SUBSCRIBE · EVENT · WAL RESUME"]
-        P3["Cryptographic Trust Boundary\nNoise_IK/XX + StrikeRegister · ZPOP Ed25519 zep-cap · BLAKE3 Pin · ZEP-APPROVAL-V2"]
-        P4["32-Byte Wire Frame & ZEP-Canon\nMagic · 19 Opcodes · 8 Flags (CODEC_CANON/TYPED_RESULT/SLAB) · Castagnoli CRC32C"]
+    subgraph L4["Layer 4 — Capabilities, Multimodal Execution & Live State"]
+        C1["CAP_INDEX · CAP_SCHEMA · BLAKE3 Schema Pinning"]
+        C2["EXEC · EXEC_DAG ($PREV Piping) · Idempotency Dedup"]
+        C3["Typed Multimodal (PNG/PDF/WAV/Arrow) · SUBSCRIBE/EVENT · PROGRESS"]
     end
 
-    subgraph Layer2["Transport Bindings (Standalone zepd)"]
-        T1["zep+quic://\nQUIC + Strict TLS 1.3 (Optional 0-RTT)"]
-        T2["zep+wss://\nBinary WebSocket + Strict TLS 1.3 (Tunnels / Proxies)"]
-        T3["zep+shm:// (Optional Local Accelerator)\nLinux memfd + F_SEAL_WRITE / macOS & BSD shm_open / Windows Loopback"]
+    subgraph L3["Layer 3 — Cryptographic Trust Boundary (Non-Optional)"]
+        S1["Noise_IK / Noise_XX E2EE (X25519 + ChaCha20-Poly1305 + BLAKE3)"]
+        S2["ZPOP Ed25519 Proof-of-Possession + Offline-Attenuated zep-cap"]
+        S3["ZEP-APPROVAL-V2 Single-Use Session-Bound Human Approval"]
     end
 
-    L1 & L2 & L3 --> P1 --> P2 --> P3 --> P4
-    P4 --> T1 & T2 & T3
+    subgraph L2["Layer 2 — Framing, Codecs, Multiplexing & Recovery"]
+        F1["Fixed 32-Byte Little-Endian Header + Hardware Castagnoli CRC32C"]
+        F2["ZEP-Canon (Normative Cross-Language + TLV) · rkyv (Rust Zero-Copy)"]
+        F3["19-Opcode FSM · 4-Lane Priority Preemption · WINDOW_UPDATE · JobWal RESUME"]
+    end
+
+    subgraph L1["Layer 1 — Transport Bindings (Identical Wire Contract)"]
+        T1["zep+quic://\nQUIC + Strict TLS 1.3\n(LAN / WAN / Cloud)"]
+        T2["zep+wss://\nBinary WebSocket + TLS 1.3\n(Firewalls / Tunnels / Proxies)"]
+        T3["zep+shm:// (Optional Local)\nLinux memfd+F_SEAL_WRITE\nmacOS/BSD shm_open · Win Loopback"]
+    end
+
+    A1 & A2 & A3 --> C1 & C2 & C3
+    C1 & C2 & C3 --> S1 & S2 & S3
+    S1 & S2 & S3 --> F1 & F2 & F3
+    F1 & F2 & F3 --> T1 & T2 & T3
 ```
 
-> See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full 11-crate dependency graph, `unsafe` containment map, and end-to-end cryptographic trust sequence diagram.
+### OS-Independence Guarantee
+- **Layers 2–5 and Remote Transports (`zep+quic://`, `zep+wss://`, HTTPS `/.well-known/zep.json`)** have **zero OS-specific protocol rules**—every byte on the wire is identical across Linux, macOS, Windows, and BSD.
+- Only the **optional local same-host accelerator (`zep+shm://`)** adapts to native OS primitives (`memfd_create` + `F_SEAL_WRITE` + `SO_PEERCRED` on Linux, POSIX `shm_open` + `fstat` on macOS/BSD, authenticated loopback fallback on Windows).
 
 ---
 
-## Wire Format (32-Byte Header & `ZEP-Canon`)
+## End-to-End Session & Security Lifecycle
 
-Every ZEP message—across every language, OS, and transport—uses one fixed **32-byte little-endian header** immediately followed by raw binary payload bytes (zero JSON-RPC envelope, zero Base64 encoding):
+No unauthenticated, unencrypted, unpinned, or unapproved sensitive execution can occur on a conforming ZEP daemon:
 
-| Offset | Size | Field | Description |
-| :---: | :---: | :--- | :--- |
-| `0` | 4 B | `magic` | ASCII `ZEP\0` (`0x5A 0x45 0x50 0x00`) |
-| `4` | 1 B | `version` | Wire version (`0x01`) |
-| `5` | 1 B | `opcode` | **19 opcodes:** `HELLO` (`0x01`)..`CLOSE` (`0x0E`) + `PROGRESS` (`0x0F`), `SUBSCRIBE` (`0x10`), `EVENT` (`0x11`), `APPROVAL_REQ` (`0x12`), `APPROVAL_RESP` (`0x13`) |
-| `6` | 1 B | `flags` | `E2EE (0x01)` · `ZSTD (0x02)` · `END_STREAM (0x04)` · `PRIORITY_HIGH (0x08)` · `BATCH_DAG (0x10)` · `SLAB (0x20)` · `CODEC_CANON (0x40)` · `TYPED_RESULT (0x80)` |
-| `7` | 1 B | `lane` | Strict priority lane: `0=Control` > `1=Interactive` > `2=ToolCall` > `3=BulkStream` |
-| `8` | 4 B | `stream_id` | Multiplexed logical stream ID (`0` = connection control) |
-| `12` | 4 B | `payload_len` | Payload length in bytes (hard cap 16 MiB) |
-| `16` | 8 B | `seq` | Strictly monotonic sequence number (bound into AEAD nonce) |
-| `24` | 4 B | `epoch` | Monotonic session/recovery epoch (bound into AEAD nonce) |
-| `28` | 4 B | `header_crc32c` | Hardware-accelerated Castagnoli CRC32C (`0x82F63B78`) over bytes `0..28` |
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Client (CLI / LLM / Python / C11)
+    participant Disc as Discovery & Token Endpoint
+    participant Daemon as ZEP Transport (QUIC / WSS / SHM)
+    participant Worker as Sandboxed Worker & WAL
 
-See [`spec/SPEC.md`](spec/SPEC.md) for the exact `ZEP-Canon` + `TlvExtension` binary grammar, 21 deterministic error codes, `MediaType` registry, `Noise_IK`/`Noise_XX` AEAD binding, `ZPOP`, and `ZEP-APPROVAL-V2` transcripts.
+    Client->>Disc: GET /.well-known/zep.json (HTTP or TLS 1.3 HTTPS)
+    Disc-->>Client: Ed25519-Signed ZepDiscoveryManifest (ZEP-MANIFEST-V1)
+    Note over Client: Verify signature_hex against root_authority_pubkey
 
----
+    Client->>Disc: POST /zep/token (credential + client Ed25519 subject_pubkey)
+    Note over Disc: Loopback-only (default) · Rate-limited · Root prefix confinement
+    Disc-->>Client: Short-lived non-delegatable Ed25519 zep-cap token (ZCAP)
 
-## Transport Bindings
+    Client->>Daemon: Connect TLS 1.3 (zep+quic:// or zep+wss://) or 0600 UDS
+    Client->>Daemon: Opcode::Hello (Noise_IK initiator message)
+    Note over Daemon: NoiseIkStrikeRegister blocks 0-RTT & network ephemeral replays
+    Daemon-->>Client: Opcode::Hello (Noise_IK responder message -> E2EE session)
 
-| URI Scheme | Transport Binding | OS Coverage | Best For |
-| :--- | :--- | :--- | :--- |
-| **`zep+quic://`** | QUIC + strict TLS 1.3 (ALPN `zep/1`, optional 0-RTT + `NoiseIkStrikeRegister`) | Linux · macOS · Windows · BSD | Remote servers, LAN/WAN, cloud agents, zero HOL blocking |
-| **`zep+wss://`** | Binary WebSocket over strict TLS 1.3 | Linux · macOS · Windows · BSD | HTTP-only reverse proxies, corporate firewalls, Cloudflare Tunnels |
-| **`zep+shm://`** | Linux `memfd` ring + `F_SEAL_WRITE` immutable slabs (`0600` + `SO_PEERCRED`); macOS/BSD POSIX `shm_open` + `fstat` + `mmap`; Windows CSPRNG loopback fallback | All OSes | Optional sub-microsecond same-host agent swarms & multi-MiB binary transfers |
+    Client->>Daemon: [E2EE] Opcode::Auth (ZPOP: ZCAP + Ed25519 PoP over handshake_hash)
+    Note over Daemon: Strict Ed25519 chain verify + session binding (anti-token-theft)
+    Daemon-->>Client: [E2EE] Opcode::Auth ("OK")
 
----
+    Client->>Daemon: [E2EE] Opcode::CapIndex / Opcode::CapSchema
+    Daemon-->>Client: [E2EE] Token-filtered catalog + BLAKE3(schema) pins
 
-## Zero-MCP Direct LLM Runtime (`zep-llm`)
-
-LLMs speak native function calling—not MCP or UTCP. `zep-llm` projects ZEP capabilities directly into **Gemini**, **Anthropic Claude**, **OpenAI**, and **Ollama/vLLM** APIs against either a local worker or a remote `zepd` daemon:
-
-```bash
-# Local workspace chat over ZEP (zero MCP)
-GEMINI_API_KEY=... ./target/release/zep chat \
-  --provider gemini --model gemini-2.5-flash \
-  --prompt "Inspect this workspace and summarize Cargo.toml"
-
-# Remote encrypted zepd chat over QUIC/WSS
-ANTHROPIC_API_KEY=... ./target/release/zep chat \
-  --provider anthropic --model claude-sonnet-4-20250514 \
-  --url http://127.0.0.1:8820 --grant "$ZEP_OWNER_GRANT" --cert /tmp/zepd.der --transport quic \
-  --prompt "List files and inspect README.md"
-
-# Local Ollama (zero API key required; never leaks OPENAI_API_KEY)
-./target/release/zep chat \
-  --provider ollama --model qwen2.5-coder:7b \
-  --prompt "List files in the current workspace"
-```
-
-- **Auto Direct-vs-Progressive Mode:** `<= 8` capabilities project directly; `> 8` capabilities switch to 3 progressive meta-tools (`zep_search`, `zep_inspect`, `zep_run_dag`), saving **>85–90% prompt tokens** on 50+ tools.
-- **Native Multimodal Pass-Through:** Binary PNG/JPEG/WEBP/PDF/WAV outputs map cleanly to Gemini `inlineData`, Anthropic `image`/`document`, and OpenAI follow-up `image_url`.
-- **Fail-Closed Cryptographic Approval Gate:** Sensitive operations (`pc_write`, `pc_edit`, `pc_shell`, `pc_job_start`, `pc_job_input`, `pc_job_kill`) are **blocked by default** unless authorized by a valid owner-signed Ed25519 `APPROVAL_RESP` evaluated on post-`$PREV`-expanded arguments.
-
----
-
-## Polyglot SDKs & C-ABI (`libzep`)
-
-All 4 languages share and verify the exact same 13 binary test vectors in [`spec/vectors/`](spec/vectors/):
-
-- **Rust:** 11 workspace crates (`zep-wire`, `zep-sec`, `zep-core`, `zep-shm`, `zep-net`, `zep-bridge`, `zep-llm`, `zep-daemon`, `zep-ffi`, `zep-cli`, `zep-bench`).
-- **Python ([`sdks/python/`](sdks/python/README.md)):** Zero-dependency `zep_protocol` package (pure-Python `ZEP-Canon` + CRC32C + `ZepNativeWorker` + full remote TLS 1.3 `Noise_IK`/`ZPOP` **`ZepRemoteClient`** via `libzep`).
-- **TypeScript / Node.js ([`sdks/typescript/`](sdks/typescript/README.md)):** Zero-dependency `@qira-dev/zep-protocol` ESM + `.d.ts` (`ZEP-Canon`, CRC32C, `packBinaryFrame`/`unpackBinaryFrame`, `discoverWellKnown`, `exchangeToken`).
-- **C / C++ ([`crates/zep-ffi/include/zep.h`](crates/zep-ffi/include/zep.h)):** C11 header + `libzep.{so,dylib}` / `zep.dll` exposing `ZepWorkerHandle`, `ZepClientHandle`, `zep_generate_keypair`, `zep_blake3_hash`, wire header codec, `CAP_INDEX`, `EXEC`, and `EXEC_DAG`.
-
-```bash
-# Run Python SDK (golden vectors + native worker + live ZepRemoteClient over QUIC & WSS)
-cargo build --release --locked -p zep-ffi -p zep-daemon
-ZEP_REQUIRE_FFI=1 python3 -m unittest discover -s sdks/python/tests -v
-
-# Run TypeScript / Node.js SDK (golden vectors + binary framing + live zepd interop)
-node --test sdks/typescript/test/sdk.test.mjs
-
-# Run C11 smoke test with ASAN + UBSAN (Linux)
-gcc -std=c11 -Wall -Wextra -Werror -DNDEBUG -fsanitize=address,undefined \
-  -I crates/zep-ffi/include crates/zep-ffi/examples/smoke.c \
-  -L target/release -lzep -Wl,-rpath,'$ORIGIN' -o target/release/zep_c_smoke
-LSAN_OPTIONS=detect_leaks=0 ./target/release/zep_c_smoke
+    Client->>Daemon: [E2EE] Opcode::Exec or Opcode::ExecDag (cap_id + schema_blake3 + arg)
+    Note over Daemon: Check expiry · cap_ids · path_prefixes · timeout · rate limit · BLAKE3 pin
+    alt Sensitive Capability (e.g. pc_write, pc_shell)
+        Daemon-->>Client: [E2EE] Opcode::ApprovalReq (CSPRNG id + BLAKE3(post-$PREV arg))
+        Client->>Daemon: [E2EE] Opcode::ApprovalResp (113B ZEP-APPROVAL-V2 owner signature)
+        Note over Daemon: Single-use check · Verify server_id + handshake_hash + args + summary
+    end
+    Daemon->>Worker: spawn_blocking(execute_for_owner) -> record to JobWal
+    Worker-->>Daemon: Typed binary/text output
+    Daemon-->>Client: [E2EE] Opcode::Result (ZEP-Canon payload)
 ```
 
 ---
 
-## Protocol Comparison: MCP vs. UTCP vs. ZEP v5.0
+## Wire Format & Opcodes
 
-| Dimension | MCP | UTCP | ZEP (`v5.0.0`) |
+Every ZEP frame begins with an aligned **32-byte little-endian header** immediately followed by `payload_len` raw bytes (hard cap `16 MiB`). Bytes `0..28` are authenticated both by hardware **Castagnoli `CRC32C`** (`0x82F63B78`) and as **ChaCha20-Poly1305 Associated Data (AD)**:
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                   magic ("ZEP\0" = 0x5A455000)                |  0..4
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|  version (1)  |    opcode     |     flags     |     lane      |  4..8
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                           stream_id                           |  8..12
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                          payload_len                          | 12..16
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                             seq                               | 16..24
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                             epoch                             | 24..28
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                         header_crc32c                         | 28..32
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                    payload (payload_len B) ...                | 32..
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+```
+
+- **8 Wire Flags:** `E2EE (0x01)` · `COMPRESSED_ZSTD (0x02)` · `END_STREAM (0x04)` · `PRIORITY_HIGH (0x08)` · `BATCH_DAG (0x10)` · `SLAB (0x20)` *(mutually exclusive with `E2EE`/`ZSTD`)* · `CODEC_CANON (0x40)` · `TYPED_RESULT (0x80)`.
+- **4 Priority Lanes:** `0 = Control` > `1 = Interactive` > `2 = ToolCall` > `3 = BulkStream` (with lower-priority shedding under saturation so `Control` frames can never be starved).
+
+### 19 Protocol Opcodes
+
+| Category | Opcodes | Purpose |
+| :--- | :--- | :--- |
+| **Session & Control** | `HELLO (0x01)` · `AUTH (0x02)` · `HEARTBEAT (0x0B)` · `ERROR (0x0D)` · `CLOSE (0x0E)` | Noise_IK/XX handshake, `ZPOP` capability auth, liveness, deterministic errors (`1`–`21`), clean drain |
+| **Discovery & Pinning** | `CAP_INDEX (0x03)` · `CAP_SCHEMA (0x04)` | Token-filtered progressive catalog and on-demand full schema fetch with `BLAKE3` pins |
+| **Execution & Batching** | `EXEC (0x05)` · `EXEC_DAG (0x06)` · `RESULT (0x08)` | Single capability calls and 1-round-trip server-side `$PREV` DAG pipelines with idempotency dedup |
+| **Streaming & Recovery** | `DATA (0x07)` · `CANCEL (0x09)` · `WINDOW_UPDATE (0x0A)` · `RESUME (0x0C)` | Streaming binary chunks, preemptive cancellation, credit backpressure, WAL byte-offset recovery |
+| **Events & Approvals** | `PROGRESS (0x0F)` · `SUBSCRIBE (0x10)` · `EVENT (0x11)` · `APPROVAL_REQ (0x12)` · `APPROVAL_RESP (0x13)` | Structured progress, live resource pub/sub, and cryptographic `ZEP-APPROVAL-V2` gating |
+
+### Dual Binary Codecs & Golden Test Vectors
+- **`ZEP-Canon` (`flags::CODEC_CANON`):** Normative, cross-language little-endian binary codec with pre-allocation bounds checks, trailing-byte rejection, UTF-8 char-boundary truncation, and forward-compatible `TlvExtension` blocks.
+- **`rkyv` + `bytecheck`:** Optional Rust-to-Rust zero-copy local fast path.
+- **13 Golden Binary Fixtures ([`spec/vectors/`](spec/vectors/)):** Verified byte-for-byte in Rust, Python, TypeScript/Node.js, and C11.
+
+---
+
+## System & Repository Structure
+
+The codebase is organized as a clean **specification + 11-crate Rust workspace + polyglot SDKs + documentation suite**. Every protocol, crypto, FSM, network, daemon, bridge, LLM, and CLI crate enforces **`#![forbid(unsafe_code)]`**; `unsafe` is strictly isolated to three audited OS/ABI boundary crates (`zep-shm`, `zep-ffi`, `zep-bench`):
+
+```text
+ZEP-Protocol/
+├── spec/                          # Normative protocol standard & fixtures
+│   ├── SPEC.md                    # Wire format, ZEP-Canon, Noise, ZPOP, ZEP-APPROVAL-V2, discovery
+│   ├── CONFORMANCE.md             # 16-point local + 8-point remote conformance checklist
+│   └── vectors/                   # 13 golden binary test vectors (*.bin, protected in .gitattributes)
+├── crates/
+│   ├── zep-wire/                  # [forbid(unsafe)] 32B header, CRC32C, 19 opcodes, ZEP-Canon + TLV, rkyv
+│   ├── zep-sec/                   # [forbid(unsafe)] Noise_IK/XX, ZPOP, Ed25519 zep-cap, BLAKE3 pin, APPROVAL-V2
+│   ├── zep-core/                  # [forbid(unsafe)] 19-opcode FSM, FlowController, PriorityScheduler, WAL, DAG, PubSub
+│   ├── zep-net/                   # [forbid(unsafe)] ZepTransport, unified ZepClient, TLS 1.3 QUIC/WSS, signed discovery
+│   ├── zep-bridge/                # [forbid(unsafe)] 13 sandboxed PC tools, pc_guard, MCP inbound, MCP/UTCP importers
+│   ├── zep-llm/                   # [forbid(unsafe)] Direct Gemini/Anthropic/OpenAI/Ollama drivers + local/remote agent
+│   ├── zep-daemon/                # [forbid(unsafe)] Standalone zepd daemon (HTTP/QUIC/WSS/Linux SHM/WAL/Approvals)
+│   ├── zep-cli/                   # [forbid(unsafe)] Unified zep CLI (conformance, daemon, discover, call, chat, tokens)
+│   ├── zep-shm/                   # [audited unsafe] Optional local SHM (Linux memfd/F_SEAL_WRITE, POSIX shm_open, Win)
+│   ├── zep-ffi/                   # [audited unsafe] C11 shared library libzep (Box<[u8]>, catch_unwind, ASAN+UBSAN CI)
+│   └── zep-bench/                 # [audited unsafe] MCP vs. UTCP vs. ZEP benchmark, chaos SIGKILL & security suite
+├── sdks/
+│   ├── python/                    # Zero-dep Python SDK (ZEP-Canon + ZepNativeWorker + live ZepRemoteClient)
+│   └── typescript/                # Zero-dep TypeScript/Node ESM SDK (ZEP-Canon + binary framing + discovery)
+└── docs/
+    ├── ARCHITECTURE.md            # Deep crate dependency graph, trust lifecycle & OS-independence map
+    ├── CLI_AND_DAEMON_GUIDE.md    # Complete CLI/daemon flags, remote workflows & Cloudflare Tunnel guide
+    ├── THREAT_MODEL.md            # Threat matrix (T1–T11) & honest engineering tradeoffs
+    └── ROADMAP.md                 # Completed engineering milestones & verification history
+```
+
+---
+
+## Protocol Comparison: MCP vs. UTCP vs. ZEP
+
+| Dimension | MCP | UTCP | ZEP |
 | :--- | :--- | :--- | :--- |
 | **Wire Format** | JSON-RPC 2.0 (text) | JSON / HTTP / CLI manuals | 32-byte binary + `ZEP-Canon` + `TlvExtension` + `rkyv` |
 | **Transport Model** | stdio / Streamable HTTP | HTTP / HTTPS / CLI | OS-independent (`zep+quic://` TLS 1.3, `zep+wss://`) + optional `zep+shm://` |
 | **Multimodal Binary Payloads** | Base64 inside JSON (+33% bloat) | HTTP body / multipart | Typed `MediaType` raw binary slices (+0.003–0.011%) & `F_SEAL_WRITE` slabs |
 | **LLM Context Token Cost** | High (dumps full JSON catalog) | Medium (manual lookup) | Auto Direct/Progressive (`CAP_INDEX` + `EXEC_DAG` — **90.2% saved** at 50 tools) |
-| **Discovery & Auth** | External OAuth; no schema pin | Underlying API auth | Signed `/.well-known/zep.json` · `Noise_IK`/`XX` · `ZPOP` `Ed25519` `zep-cap` · `BLAKE3` pin |
-| **Human-in-the-Loop Safety** | Client-side UI convention | None | Single-use session-bound `ZEP-APPROVAL-V2` bound to post-`$PREV` `BLAKE3(args)` |
+| **Discovery & Auth** | External OAuth; no schema pin | Underlying API auth | Signed `/.well-known/zep.json` · `Noise_IK`/`XX` · `ZPOP` `zep-cap` · `BLAKE3` pin |
+| **Human-in-the-Loop Safety** | Client-side UI convention | None | Single-use session-bound `ZEP-APPROVAL-V2` over post-`$PREV` `BLAKE3(args)` |
 | **Live Events & Recovery** | SSE / stateless | Stateless | `SUBSCRIBE`/`EVENT` Pub/Sub · `PROGRESS` · Credit `WINDOW_UPDATE` · WAL `RESUME` |
-| **Direct LLM / Polyglot** | Host-mediated | Manual wrapper | Built-in `zep-llm` (Gemini/Claude/OpenAI/Ollama) + Rust/Python/TS/C11 SDKs + MCP bridge |
+| **Direct LLM / Polyglot** | Host-mediated | Manual wrapper | Built-in `zep-llm` (Gemini/Claude/OpenAI/Ollama) + Rust/Python/TS/C11 SDKs |
 
 ---
 
-## Reference Implementation Benchmarks
+## Benchmarks
 
-Measured reproducibly via `./target/release/zep bench` comparing **MCP (Node.js)**, **Live MCP (Rust `pc_mcp`)**, **UTCP (Direct HTTP)**, and **ZEP (`zep+shm://` Plain, `Noise_IK` E2EE, `F_SEAL_WRITE` SealedSlab, & `zep+quic://` 0-RTT)**:
+Measured reproducibly via `./target/release/zep bench` comparing **MCP (Node.js)**, **Live MCP (Rust)**, **UTCP (Direct HTTP)**, and **ZEP (`zep+shm://` Plain, `Noise_IK` E2EE, `F_SEAL_WRITE` SealedSlab, & `zep+quic://` 0-RTT)**:
 
 | Benchmark | MCP (Node) | MCP (Rust) | UTCP (HTTP) | ZEP (`zep+quic://`) | ZEP (`zep+shm://`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -196,23 +238,33 @@ Measured reproducibly via `./target/release/zep bench` comparing **MCP (Node.js)
 
 ---
 
+## Polyglot SDKs & C11 ABI
+
+Every language verifies the exact same 13 binary test vectors in [`spec/vectors/`](spec/vectors/) in CI across Linux, macOS, and Windows:
+
+- **Rust:** Native workspace crates (`zep-wire`, `zep-sec`, `zep-core`, `zep-net`, `zep-llm`, `zep-daemon`, `zep-cli`).
+- **Python ([`sdks/python/`](sdks/python/README.md)):** Zero-dependency `zep_protocol` package with pure-Python `ZEP-Canon` + `ctypes` bindings for `ZepNativeWorker` and full remote TLS 1.3 + `Noise_IK`/`ZPOP` **`ZepRemoteClient`** (verified live over QUIC & WSS).
+- **TypeScript / Node.js ([`sdks/typescript/`](sdks/typescript/README.md)):** Zero-dependency `@qira-dev/zep-protocol` ESM + `.d.ts` with `ZEP-Canon`, `packBinaryFrame`/`unpackBinaryFrame`, and hardened `discoverWellKnown` / `exchangeToken`.
+- **C / C++ ([`crates/zep-ffi/include/zep.h`](crates/zep-ffi/include/zep.h)):** C11 ABI (`libzep.{so,dylib}` / `zep.dll`) exposing `ZepWorkerHandle`, `ZepClientHandle`, `zep_generate_keypair`, `zep_blake3_hash`, and wire header codecs, tested under **`-fsanitize=address,undefined` (ASAN + UBSAN)**.
+
+---
+
 ## Quickstart
 
 ```bash
 git clone https://github.com/qira-dev/ZEP-Protocol.git
 cd ZEP-Protocol
 
-# 1. Verify formatting, strict clippy (0 warnings), tests, and security advisories
+# 1. Verify formatting, clippy (0 warnings), full workspace tests & 0 security advisories
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo audit
 
-# 2. Build release CLI (zep), daemon (zepd), C-ABI library (libzep), and bench suite
+# 2. Build release CLI (zep), standalone daemon (zepd), C11 library (libzep) & benchmark suite
 cargo build --release --locked --workspace
 
-# 3. Inspect protocol summary & run the 16-point live ZEP v5.0.0 conformance suite
-./target/release/zep info
+# 3. Run the 16-point normative protocol conformance suite
 ./target/release/zep conformance
 
 # 4. Start standalone multi-transport daemon & run live remote calls / conformance
@@ -220,13 +272,17 @@ ZEP_OWNER_GRANT="dev-secret" ./target/release/zepd --root . --write-cert /tmp/ze
 ./target/release/zep discover --url http://127.0.0.1:8820
 ./target/release/zep call ping --url http://127.0.0.1:8820 --grant dev-secret --cert /tmp/zepd.der --transport quic
 ./target/release/zep conformance --target http://127.0.0.1:8820 --grant dev-secret --cert /tmp/zepd.der --transport wss
+
+# 5. Direct zero-MCP LLM chat (Gemini, Anthropic, OpenAI, or local Ollama — local or remote --url)
+./target/release/zep chat --provider ollama --model qwen2.5-coder:7b --prompt "List files in this workspace"
+
+# 6. Verify Python SDK (native + live ZepRemoteClient), TypeScript SDK & C11 ASAN+UBSAN
+ZEP_REQUIRE_FFI=1 python3 -m unittest discover -s sdks/python/tests -v
+node --test sdks/typescript/test/sdk.test.mjs
 ```
 
-> See [`docs/CLI_AND_DAEMON_GUIDE.md`](docs/CLI_AND_DAEMON_GUIDE.md) for offline `mint-token` → `attenuate-token` delegation, `--approval-caps`, `--wal-dir`, Linux `--shm`, and Cloudflare Tunnel deployment.
-
 ### Legacy MCP Client Bridge (Optional)
-
-For legacy MCP hosts (Claude Code, Cursor, Gemini CLI), ZEP ships a lean **3-tool progressive MCP bridge** (`zep_discover`, `zep_schema`, `zep_exec` — cutting 50-tool prompt overhead by **>85%**):
+For legacy MCP hosts (Claude Code, Cursor, Gemini CLI), ZEP includes a lean **3-tool progressive MCP bridge** (`zep_discover`, `zep_schema`, `zep_exec`):
 
 ```json
 {
@@ -241,27 +297,18 @@ For legacy MCP hosts (Claude Code, Cursor, Gemini CLI), ZEP ships a lean **3-too
 
 ---
 
-## Repository Layout
+## Documentation Hub
 
-| Path | Description |
+| Document | Contents |
 | :--- | :--- |
-| [`spec/SPEC.md`](spec/SPEC.md) | Formal ZEP `v5.0.0` normative protocol specification |
-| [`spec/CONFORMANCE.md`](spec/CONFORMANCE.md) | 16-point local + 8-point remote conformance checklist (`zep conformance` / `--target`) |
-| [`spec/vectors/`](spec/vectors/) | 13 deterministic Golden Binary Test Vectors shared across all languages |
-| [`docs/`](docs/) | [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`CLI_AND_DAEMON_GUIDE.md`](docs/CLI_AND_DAEMON_GUIDE.md) · [`THREAT_MODEL.md`](docs/THREAT_MODEL.md) · [`ROADMAP.md`](docs/ROADMAP.md) · [`BLUEPRINT.md`](docs/BLUEPRINT.md) |
-| [`crates/zep-wire`](crates/zep-wire) | 32-byte wire header, 19 opcodes, Castagnoli `CRC32C`, `ZEP-Canon` + `TlvExtension` + `rkyv`/`bytecheck` (`#![forbid(unsafe_code)]`) |
-| [`crates/zep-sec`](crates/zep-sec) | `Noise_IK`/`Noise_XX` E2EE, `ZPOP` PoP, `Ed25519` `zep-cap` (`ed25519-dalek 3.0`), `BLAKE3` pinning, `ZEP-APPROVAL-V2` (`#![forbid(unsafe_code)]`) |
-| [`crates/zep-core`](crates/zep-core) | `SessionFsm`, `FlowController`, `PriorityScheduler`, `JobWal`, `DagRunner`, `SubscriptionBroker` (`#![forbid(unsafe_code)]`) |
-| [`crates/zep-net`](crates/zep-net) | `ZepTransport`, unified `ZepClient`, strict TLS 1.3 `zep+quic://` + `NoiseIkStrikeRegister`, `zep+wss://`, HTTPS/signed `/.well-known/zep.json` (`#![forbid(unsafe_code)]`) |
-| [`crates/zep-shm`](crates/zep-shm) | Optional local `zep+shm://` accelerator (Linux `memfd` + `F_SEAL_WRITE` slabs; macOS/BSD POSIX `shm_open` + `fstat`; Windows loopback) |
-| [`crates/zep-bridge`](crates/zep-bridge) | Native 13-tool sandboxed `PcNativeWorker` (typed multimodal + POSIX `/bin/sh` fallback) + optional MCP/UTCP bridges (`#![forbid(unsafe_code)]`) |
-| [`crates/zep-llm`](crates/zep-llm) | Zero-MCP direct LLM drivers (Gemini, Anthropic Claude, OpenAI, Ollama) + local/remote `ZepAgentLoop` (`#![forbid(unsafe_code)]`) |
-| [`crates/zep-daemon`](crates/zep-daemon) | Standalone `zepd` daemon serving signed discovery, `/zep/token`, QUIC, WSS, Linux SHM, WAL `RESUME`, Pub/Sub & `ZEP-APPROVAL-V2` (`#![forbid(unsafe_code)]`) |
-| [`crates/zep-ffi`](crates/zep-ffi) | C-ABI shared library (`libzep`: `ZepWorkerHandle`, `ZepClientHandle`, `zep_generate_keypair`) + C11 header (`include/zep.h`) + ASAN/UBSAN `smoke.c` |
-| [`crates/zep-cli`](crates/zep-cli) | Unified `zep` CLI (`info`, `conformance`, `bench`, `daemon`, `discover`, `call`, `chat`, `mcp-bridge`, `mint-token`, `attenuate-token`, `import-manifest`) |
-| [`crates/zep-bench`](crates/zep-bench) | Head-to-head MCP(Node/Rust) vs. UTCP vs. ZEP(SHM/QUIC) benchmark, chaos `SIGKILL`, and security suite |
-| [`sdks/python`](sdks/python) | Official zero-dependency Python SDK (`zep_protocol` + `ZepNativeWorker` + `ZepRemoteClient` via `libzep`) |
-| [`sdks/typescript`](sdks/typescript) | Official zero-dependency TypeScript / Node.js SDK (`@qira-dev/zep-protocol`) |
+| [**`spec/SPEC.md`**](spec/SPEC.md) | Normative wire framing, `ZEP-Canon` + `TlvExtension`, 19 opcodes, 21 error codes, Noise E2EE, `ZPOP`, `ZEP-APPROVAL-V2`, discovery |
+| [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) | 11-crate dependency graph, OS-independence boundary, trust sequence, and `unsafe` isolation guarantees |
+| [**`docs/CLI_AND_DAEMON_GUIDE.md`**](docs/CLI_AND_DAEMON_GUIDE.md) | Complete `zep` & `zepd` flags, offline `mint-token → attenuate-token`, Python `ZepRemoteClient`, and Cloudflare Tunnel setup |
+| [**`spec/CONFORMANCE.md`**](spec/CONFORMANCE.md) | 16-point local + 8-point remote conformance specification |
+| [**`docs/THREAT_MODEL.md`**](docs/THREAT_MODEL.md) | Security threat matrix (`T1`–`T11`) and honest engineering tradeoffs |
+| [**`SECURITY.md`**](SECURITY.md) | Security architecture and private vulnerability reporting policy |
+| [**`CONTRIBUTING.md`**](CONTRIBUTING.md) | Engineering standards and mandatory cross-platform verification gates |
+| [**`CHANGELOG.md`**](CHANGELOG.md) | Full release history |
 
 ---
 

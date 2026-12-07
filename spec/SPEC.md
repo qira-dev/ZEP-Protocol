@@ -205,3 +205,21 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 | `zep+quic://` | QUIC + TLS 1.3 (ALPN `zep/1`, 0-RTT reconnect) | 1:1 ZEP stream ↔ QUIC bi-stream | Remote LAN / WAN / VPS / Cloud |
 | `zep+wss://` | Binary WebSocket over TLS 1.3 | 1 ZEP frame = 1 binary WS message | HTTP-only reverse proxies / CDNs / Tunnels |
 | `zep+shm://` | Local IPC accelerator (Linux `memfd` + `F_SEAL_WRITE` slabs; macOS/BSD POSIX `shm_open` + `mmap`; Windows loopback fallback) | 32B header + payload / zero-copy slab fd | Sub-microsecond same-host agent swarms |
+
+---
+
+## 6. Protocol Extensions, Operations & Post-Quantum Readiness (`v5.0.0`)
+
+### 6.1 `HELLO` Capability Negotiation & Critical TLV Rules
+- `HelloCapabilitiesPayload` (`ZEP-Canon`) negotiates protocol version, capability bitmask (`ZSTD`, `EXEC_DAG`, `PUBSUB`, `APPROVAL_V2`, `PQ_HYBRID`, `SHM_SLAB`), and ordered `CipherSuite` preference (`NoiseIk25519ChaChaPolyBlake3`, `NoiseXx25519ChaChaPolyBlake3`, `HybridX25519MlKem768ChaChaPolyBlake3`).
+- `TlvExtension` tags follow the critical-bit rule (`0x8000`): unknown non-critical tags are skipped safely; unknown critical tags **MUST** be rejected with `UnsupportedVersion(2)`.
+
+### 6.2 Post-Quantum Hybrid Combiner (`Noise_IKpsk0_25519+MLKEM768_ChaChaPoly_BLAKE3`)
+- `NoiseHandshake::new_hybrid_ik_initiator` / `new_hybrid_ik_responder` mixes a 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768) into both the Noise chaining key (`mix_key`) and transcript hash (`mix_hash`), binding `CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3` into the handshake transcript. A mismatched PQ secret deterministically fails `AEAD` verification on message 1.
+
+### 6.3 Stream Lifecycle, Quotas, Policy-as-Code & Tamper-Evident Audit
+- **Stream Table:** Per-stream HTTP/2-style state machine (`Idle -> Open -> HalfClosedLocal|HalfClosedRemote -> Closed`), capped at `MAX_CONCURRENT_STREAMS = 1024`, with idempotent `CANCEL` and graceful `GOAWAY` draining.
+- **Policy-as-Code (`ZEP-POLICY-V1`):** Local declarative policy files (`zepd --policy <file>`) evaluate strict `Deny > RequireApproval > Allow > default` precedence before execution.
+- **Tamper-Evident Audit (`--audit-log`):** Append-only OTLP-friendly JSONL records linked via a BLAKE3 hash chain (`prev_hash` → `entry_hash`), verifiable offline via `zep trace --audit <file.jsonl>`.
+- **Enterprise Key Management:** `KeyRing::save_encrypted` / `load_encrypted` (`ZEP-KEYRING-ENC-V1`, stretched salted BLAKE3 KDF + ChaCha20-Poly1305 AEAD, mode `0600`), multi-issuer `TrustBundle` with per-issuer capability ceilings, `DaemonConfig::trusted_issuers`, `grant_type: "oidc_bearer"`, and pluggable `ApprovalBroker`.
+

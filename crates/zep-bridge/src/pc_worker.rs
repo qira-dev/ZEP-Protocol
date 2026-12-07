@@ -614,7 +614,12 @@ impl PcNativeWorker {
             if !is_image_ext(&p) && md.len() > MAX_TEXT_READ_BYTES {
                 return Err("FILE_TOO_LARGE (max 8 MiB)".to_owned());
             }
-            return fs::read(&p).map_err(|e| format!("read failed: {e}"));
+            let cap = if is_image_ext(&p) {
+                MAX_IMAGE_READ_BYTES
+            } else {
+                MAX_TEXT_READ_BYTES
+            };
+            return read_file_nofollow(&p, cap);
         }
 
         let a = PcReadArgs::decode(arg)?;
@@ -631,7 +636,7 @@ impl PcNativeWorker {
             if md.len() > MAX_IMAGE_READ_BYTES {
                 return Err("IMAGE_TOO_LARGE (max 5 MiB)".to_owned());
             }
-            return fs::read(&p).map_err(|e| format!("read failed: {e}"));
+            return read_file_nofollow(&p, MAX_IMAGE_READ_BYTES);
         }
 
         if p.extension()
@@ -646,7 +651,7 @@ impl PcNativeWorker {
         if md.len() > MAX_TEXT_READ_BYTES {
             return Err("FILE_TOO_LARGE (max 8 MiB)".to_owned());
         }
-        let raw = fs::read(&p).map_err(|e| format!("read failed: {e}"))?;
+        let raw = read_file_nofollow(&p, MAX_TEXT_READ_BYTES)?;
         let text = String::from_utf8_lossy(&raw);
         let offset = a.offset.unwrap_or(1).max(1) as usize;
         let limit = a.limit.unwrap_or(2000).clamp(1, 5000) as usize;
@@ -869,9 +874,10 @@ impl PcNativeWorker {
             }
         }
         let tmp_path = canon_parent.join(format!(".zep_write_{}.tmp", random_u64()));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        apply_nofollow_flag(&mut opts);
+        let mut f = opts
             .open(&tmp_path)
             .map_err(|e| format!("WRITE_FAIL: {e}"))?;
         if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
@@ -912,7 +918,9 @@ impl PcNativeWorker {
         if md.len() > MAX_WRITE_BYTES as u64 {
             return Err("FILE_TOO_LARGE (max 2 MiB)".to_owned());
         }
-        let cur = fs::read_to_string(&target).map_err(|e| format!("READ_FAIL: {e}"))?;
+        let cur_bytes = read_file_nofollow(&target, MAX_WRITE_BYTES as u64)
+            .map_err(|e| format!("READ_FAIL: {e}"))?;
+        let cur = String::from_utf8(cur_bytes).map_err(|e| format!("READ_FAIL: {e}"))?;
         let count = cur.matches(&a.old_text).count();
         if count == 0 {
             return Err("old_text not found".to_owned());
@@ -1252,4 +1260,136 @@ fn glob_to_regex(g: &str) -> Regex {
 #[allow(dead_code)]
 fn _has_parent_dir(p: &Path) -> bool {
     p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Apply OS-native `O_NOFOLLOW` on Unix (zero `unsafe`) to eliminate symlink TOCTOU races.
+fn apply_nofollow_flag(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW_FLAG: i32 = 0x10000;
+
+        #[cfg(all(
+            target_os = "linux",
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        const O_NOFOLLOW_FLAG: i32 = 0x20000;
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
+        #[cfg(not(any(
+            all(
+                target_os = "linux",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64",
+                    target_arch = "sparc",
+                    target_arch = "sparc64"
+                ))
+            ),
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        const O_NOFOLLOW_FLAG: i32 = 0;
+
+        if O_NOFOLLOW_FLAG != 0 {
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = opts;
+    }
+}
+
+/// Open and read a regular file without following symlinks (`O_NOFOLLOW` on Unix +
+/// `symlink_metadata` check + `f.metadata()` check + bounded `Read::take`).
+fn read_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("SYMLINK_READ_BLOCKED: refusing to open symlink".to_owned());
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_nofollow_flag(&mut opts);
+    let file = opts.open(path).map_err(|e| format!("read failed: {e}"))?;
+    let fmeta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
+    if !fmeta.is_file() {
+        return Err(format!("NOT_REGULAR_FILE: {}", path.display()));
+    }
+    let mut buf = Vec::with_capacity((fmeta.len().min(max_bytes) as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("FILE_TOO_LARGE (max {max_bytes} bytes)"));
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod nofollow_tests {
+    use super::*;
+
+    #[test]
+    fn read_file_nofollow_reads_regular_and_blocks_size_cap() {
+        let dir = std::env::temp_dir().join(format!("zep_nofollow_{}", random_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, b"hello-nofollow").unwrap();
+
+        let data = read_file_nofollow(&file, 64).unwrap();
+        assert_eq!(data, b"hello-nofollow");
+
+        let err = read_file_nofollow(&file, 5).unwrap_err();
+        assert!(err.contains("FILE_TOO_LARGE"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_nofollow_rejects_symlink_directly() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("zep_nofollow_sym_{}", random_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.txt");
+        let link = dir.join("link.txt");
+        fs::write(&target, b"secret").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let err = read_file_nofollow(&link, 64).unwrap_err();
+        assert!(
+            err.contains("SYMLINK_READ_BLOCKED") || err.contains("read failed"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

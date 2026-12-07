@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod conformance;
+mod service;
 
 use serde_json::Value;
 use std::env;
@@ -42,7 +43,7 @@ fn print_usage() {
            zep doctor\n\
            zep inspect [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
                        [--cert <der>] [--transport <quic|wss|shm>]\n\
-           zep service <install|start|stop|uninstall> [--root <dir>] [--id <name>] [--print]\n\
+           zep service <render|install|start|stop|uninstall> [--os <linux|macos|windows>] [--root <dir>] [--id <name>] [--policy <file>] [--audit-log <file>] [--print]\n\
            zep trace --hex <32-byte-header-hex...> | --file <headers.bin>\n\
            zep rotate-keys --keystore <path>\n\
            zep revoke-key --keystore <path>\n\
@@ -1093,81 +1094,6 @@ fn cmd_trace(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-struct ServiceSpec {
-    path: PathBuf,
-    content: String,
-    hint: String,
-}
-
-#[cfg(target_os = "linux")]
-fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let path = home.join(".config/systemd/user/zepd.service");
-    let content = format!(
-        "[Unit]\nDescription=ZEP daemon ({id})\nAfter=network.target\n\n\
-         [Service]\nExecStart={exe} daemon --root {root} --id {id}\nRestart=on-failure\n\n\
-         [Install]\nWantedBy=default.target\n"
-    );
-    ServiceSpec {
-        path,
-        content,
-        hint: "systemctl --user daemon-reload && systemctl --user enable --now zepd".into(),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let path = home.join("Library/LaunchAgents/dev.zep.zepd.plist");
-    let content = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>dev.zep.zepd</string>
-  <key>ProgramArguments</key><array>
-    <string>{exe}</string><string>daemon</string><string>--root</string><string>{root}</string><string>--id</string><string>{id}</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-</dict></plist>
-"#
-    );
-    ServiceSpec {
-        path,
-        content,
-        hint: "launchctl load -w ~/Library/LaunchAgents/dev.zep.zepd.plist".into(),
-    }
-}
-
-#[cfg(windows)]
-fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let path = base.join("zep").join("install-service.cmd");
-    let content = format!(
-        "@echo off\r\nsc.exe create ZEPDaemon binPath= \"{exe} daemon --root {root} --id {id}\" start= auto\r\nsc.exe start ZEPDaemon\r\n"
-    );
-    ServiceSpec {
-        path,
-        content,
-        hint: "run the generated .cmd in an elevated shell (Windows SCM requires admin)".into(),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn service_spec(exe: &str, root: &str, id: &str) -> ServiceSpec {
-    ServiceSpec {
-        path: PathBuf::from("zepd-service.txt"),
-        content: format!("{exe} daemon --root {root} --id {id}\n"),
-        hint: "no native service manager for this target; run the command manually".into(),
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn service_action(action: &str) -> Result<(), String> {
     let status = Command::new("systemctl")
@@ -1291,7 +1217,10 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
         .to_string_lossy()
         .into_owned();
     let mut id = "pc-control".to_owned();
-    let mut print_only = false;
+    let mut target_os = service::TargetOs::current();
+    let mut policy: Option<String> = None;
+    let mut audit_log: Option<String> = None;
+    let mut print_only = action == "render";
     let mut i = usize::from(args.first().is_some_and(|a| !a.starts_with("--")));
     while i < args.len() {
         match args[i].as_str() {
@@ -1301,6 +1230,18 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
             }
             "--id" if i + 1 < args.len() => {
                 id = args[i + 1].clone();
+                i += 2;
+            }
+            "--os" if i + 1 < args.len() => {
+                target_os = service::TargetOs::parse(&args[i + 1])?;
+                i += 2;
+            }
+            "--policy" if i + 1 < args.len() => {
+                policy = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--audit-log" if i + 1 < args.len() => {
+                audit_log = Some(args[i + 1].clone());
                 i += 2;
             }
             "--print" => {
@@ -1315,12 +1256,23 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("current_exe: {e}"))?
         .to_string_lossy()
         .into_owned();
-    let spec = service_spec(&exe, &root, &id);
+    let spec = service::render_service_spec(
+        target_os,
+        &service::ServiceOptions {
+            exe: &exe,
+            root: &root,
+            id: &id,
+            policy: policy.as_deref(),
+            audit_log: audit_log.as_deref(),
+        },
+    );
 
     match action {
-        "install" => {
+        "render" | "install" => {
             if print_only {
                 println!("{}", spec.content);
+                println!("# target_os: {:?}", spec.os);
+                println!("# path: {}", spec.path.display());
                 println!("# next: {}", spec.hint);
                 return Ok(());
             }
@@ -1346,7 +1298,7 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
         "start" => service_action("start"),
         "stop" => service_action("stop"),
         other => Err(format!(
-            "unknown service action '{other}'; use install|start|stop|uninstall"
+            "unknown service action '{other}'; use render|install|start|stop|uninstall"
         )),
     }
 }
@@ -1689,7 +1641,16 @@ mod tests {
 
     #[test]
     fn service_spec_renders_platform_launcher() {
-        let spec = service_spec("/usr/local/bin/zep", "/tmp/root", "pc");
+        let spec = service::render_service_spec(
+            service::TargetOs::current(),
+            &service::ServiceOptions {
+                exe: "/usr/local/bin/zep",
+                root: "/tmp/root",
+                id: "pc",
+                policy: None,
+                audit_log: None,
+            },
+        );
         #[cfg(target_os = "linux")]
         assert!(spec
             .content

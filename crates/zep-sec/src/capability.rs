@@ -371,6 +371,20 @@ impl CapabilityToken {
         })
     }
 
+    /// Verifies the chain against any of `trusted_root_pubkeys` (dual-key rotation overlap).
+    /// The token's issuer must exactly match one trusted root; signature verification is then
+    /// identical to [`Self::verify_chain`].
+    pub fn verify_chain_any(
+        &self,
+        trusted_root_pubkeys: &[[u8; 32]],
+        now_unix: u64,
+    ) -> Result<VerifiedCapability, SecError> {
+        if !trusted_root_pubkeys.contains(&self.issuer_pubkey) {
+            return Err(SecError::UntrustedIssuer);
+        }
+        self.verify_chain(&self.issuer_pubkey, now_unix)
+    }
+
     fn root_signing_bytes(
         token_id: u128,
         issuer: &[u8; 32],
@@ -583,6 +597,17 @@ pub fn verify_auth_with_pop(
     handshake_hash: &[u8; 32],
     now_unix: u64,
 ) -> Result<VerifiedCapability, SecError> {
+    verify_auth_with_pop_any(payload, &[*trusted_root_pubkey], handshake_hash, now_unix)
+}
+
+/// Like [`verify_auth_with_pop`], but accepts any root in a rotation trust bundle
+/// (`active` + `previous` keys) during a dual-key overlap window.
+pub fn verify_auth_with_pop_any(
+    payload: &[u8],
+    trusted_root_pubkeys: &[[u8; 32]],
+    handshake_hash: &[u8; 32],
+    now_unix: u64,
+) -> Result<VerifiedCapability, SecError> {
     if payload.len() < 4 + 4 + 64 || payload[0..4] != AUTH_POP_MAGIC {
         return Err(SecError::InvalidSignature);
     }
@@ -598,7 +623,7 @@ pub fn verify_auth_with_pop(
     sig_arr.copy_from_slice(&payload[sig_start..sig_start + 64]);
 
     let token = CapabilityToken::decode(tok_bytes)?;
-    let vc = token.verify_chain(trusted_root_pubkey, now_unix)?;
+    let vc = token.verify_chain_any(trusted_root_pubkeys, now_unix)?;
     let vk =
         VerifyingKey::from_bytes(&vc.subject_pubkey).map_err(|_| SecError::InvalidSignature)?;
     if vk.is_weak() {

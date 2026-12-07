@@ -36,14 +36,17 @@ fn print_usage() {
            zep conformance [--target <http://...|https://...>] [--grant <secret>] [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep bench [--sec-only]\n\
            zep daemon [--id <name>] [--root <dir>] [--http <addr>] [--quic <addr>] [--wss <addr>]\n\
-                      [--shm <sock>] [--wal-dir <dir>] [--approval-caps 6,7,8] [--owner-approval-pubkey <hex>]\n\
-                      [--enable-0rtt] [--allow-remote-token-exchange] [--write-cert <der>] [--no-local-reg]\n\
+                      [--shm <sock>] [--wal-dir <dir>] [--keystore <path>] [--approval-caps 6,7,8] [--owner-approval-pubkey <hex>]\n\
+                      [--enable-0rtt] [--enable-zstd] [--allow-remote-token-exchange] [--write-cert <der>] [--no-local-reg]\n\
            zep discover [--local] [--url <http://...|https://...>] [--cert <der>]\n\
            zep doctor\n\
            zep inspect [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
                        [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep service <install|start|stop|uninstall> [--root <dir>] [--id <name>] [--print]\n\
            zep trace --hex <32-byte-header-hex...> | --file <headers.bin>\n\
+           zep rotate-keys --keystore <path>\n\
+           zep revoke-key --keystore <path>\n\
+           zep key-info --keystore <path>\n\
            zep call <capability> [arg] [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
                     [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep chat --provider <gemini|anthropic|openai|ollama> --model <name> --prompt <text>\n\
@@ -255,6 +258,7 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let mut owner_approval_pubkey: Option<[u8; 32]> = None;
     let mut shm_socket_path: Option<PathBuf> = None;
     let mut wal_dir: Option<PathBuf> = None;
+    let mut keystore_path: Option<PathBuf> = None;
     let mut write_cert_path: Option<PathBuf> = None;
 
     let (grant, ephemeral_grant) = match env::var("ZEP_OWNER_GRANT") {
@@ -322,6 +326,10 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
                 wal_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--keystore" if i + 1 < args.len() => {
+                keystore_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--write-cert" if i + 1 < args.len() => {
                 write_cert_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -361,6 +369,7 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         allow_remote_token_exchange,
         shm_socket_path,
         wal_dir,
+        keystore_path,
     };
 
     let daemon = RunningDaemon::start(cfg)
@@ -1190,6 +1199,74 @@ fn service_action(_action: &str) -> Result<(), String> {
     Err("no native service manager for this target".into())
 }
 
+fn keystore_arg(args: &[String]) -> Result<PathBuf, String> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--keystore" if i + 1 < args.len() => return Ok(PathBuf::from(&args[i + 1])),
+            flag if !flag.starts_with("--") => return Ok(PathBuf::from(flag)),
+            _ => i += 1,
+        }
+    }
+    Err("missing --keystore <path>".into())
+}
+
+fn cmd_rotate_keys(args: &[String]) -> Result<(), String> {
+    let path = keystore_arg(args)?;
+    let existed = path.exists();
+    let mut ring = if existed {
+        zep_sec::KeyRing::load(&path).map_err(|e| format!("load {}: {e}", path.display()))?
+    } else {
+        zep_sec::KeyRing::generate()
+    };
+    if existed {
+        let new_active = ring.rotate();
+        ring.save(&path)
+            .map_err(|e| format!("save {}: {e}", path.display()))?;
+        println!("Rotated keyring {}", path.display());
+        println!("  active   : {}", hex_encode(&new_active));
+        if let Some(prev) = ring.previous_public() {
+            println!("  previous : {} (trusted overlap)", hex_encode(&prev));
+        }
+    } else {
+        ring.save(&path)
+            .map_err(|e| format!("save {}: {e}", path.display()))?;
+        println!("Created keyring {}", path.display());
+        println!("  active   : {}", hex_encode(&ring.active().public_bytes()));
+    }
+    Ok(())
+}
+
+fn cmd_revoke_key(args: &[String]) -> Result<(), String> {
+    let path = keystore_arg(args)?;
+    let mut ring =
+        zep_sec::KeyRing::load(&path).map_err(|e| format!("load {}: {e}", path.display()))?;
+    if ring.revoke_previous() {
+        ring.save(&path)
+            .map_err(|e| format!("save {}: {e}", path.display()))?;
+        println!(
+            "Revoked previous key; active remains {}",
+            hex_encode(&ring.active().public_bytes())
+        );
+    } else {
+        println!("No previous key to revoke in {}", path.display());
+    }
+    Ok(())
+}
+
+fn cmd_key_info(args: &[String]) -> Result<(), String> {
+    let path = keystore_arg(args)?;
+    let ring =
+        zep_sec::KeyRing::load(&path).map_err(|e| format!("load {}: {e}", path.display()))?;
+    println!("Keyring {}", path.display());
+    println!("  active   : {}", hex_encode(&ring.active().public_bytes()));
+    match ring.previous_public() {
+        Some(prev) => println!("  previous : {} (trusted overlap)", hex_encode(&prev)),
+        None => println!("  previous : none"),
+    }
+    Ok(())
+}
+
 fn cmd_service(args: &[String]) -> Result<(), String> {
     let action = args
         .first()
@@ -1555,6 +1632,9 @@ async fn main() {
         "inspect" => cmd_inspect(&args[2..]).await,
         "service" => cmd_service(&args[2..]),
         "trace" => cmd_trace(&args[2..]),
+        "rotate-keys" => cmd_rotate_keys(&args[2..]),
+        "revoke-key" => cmd_revoke_key(&args[2..]),
+        "key-info" => cmd_key_info(&args[2..]),
         "call" => cmd_call(&args[2..]).await,
         "chat" => cmd_chat(&args[2..]).await,
         "mcp-bridge" => cmd_mcp_bridge(&args[2..]),
@@ -1611,5 +1691,28 @@ mod tests {
                 || spec.hint.contains("elevated")
                 || spec.hint.contains("manually")
         );
+    }
+
+    #[test]
+    fn rotate_and_revoke_keyring_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "zep-cli-keys-{}-{}",
+            std::process::id(),
+            zep_sec::random_u64()
+        ));
+        let path = dir.join("keys.zep");
+        let arg = vec!["--keystore".to_owned(), path.to_string_lossy().into_owned()];
+        cmd_rotate_keys(&arg).unwrap(); // create active
+        cmd_rotate_keys(&arg).unwrap(); // rotate: previous + active
+        assert_eq!(
+            zep_sec::KeyRing::load(&path).unwrap().trusted_roots().len(),
+            2
+        );
+        cmd_revoke_key(&arg).unwrap();
+        assert_eq!(
+            zep_sec::KeyRing::load(&path).unwrap().trusted_roots().len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

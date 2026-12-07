@@ -25,6 +25,7 @@ async fn main() {
     let mut owner_approval_pubkey: Option<[u8; 32]> = None;
     let mut shm_socket_path: Option<PathBuf> = None;
     let mut wal_dir: Option<PathBuf> = None;
+    let mut keystore_path: Option<PathBuf> = None;
     let mut write_cert_path: Option<PathBuf> = None;
 
     let (grant, generated_ephemeral) = match env::var("ZEP_OWNER_GRANT") {
@@ -85,6 +86,10 @@ async fn main() {
                 wal_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--keystore" if i + 1 < args.len() => {
+                keystore_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--write-cert" if i + 1 < args.len() => {
                 write_cert_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -138,6 +143,7 @@ async fn main() {
         allow_remote_token_exchange,
         shm_socket_path,
         wal_dir,
+        keystore_path,
     };
 
     let daemon = match RunningDaemon::start(cfg).await {

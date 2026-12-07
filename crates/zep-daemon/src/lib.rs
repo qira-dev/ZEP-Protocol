@@ -40,8 +40,8 @@ use zep_net::{
     WsServer, ZepDiscoveryManifest, ZepTransport, TOKEN_EXCHANGE_PATH, WELL_KNOWN_PATH,
 };
 use zep_sec::{
-    is_safe_path_within, random_u64, verify_approval_bound, verify_auth_with_pop, AuthorityKeypair,
-    CapabilityScope, CapabilityToken, NoiseHandshake, RateLimiter, StaticKeypair,
+    is_safe_path_within, random_u64, verify_approval_bound, verify_auth_with_pop_any,
+    AuthorityKeypair, CapabilityScope, CapabilityToken, NoiseHandshake, RateLimiter, StaticKeypair,
     VerifiedCapability,
 };
 use zep_wire::{
@@ -85,6 +85,9 @@ pub struct DaemonConfig {
     pub shm_socket_path: Option<PathBuf>,
     /// Optional directory for disk-backed `JobWal` supporting `Opcode::Resume(job_id, byte_offset)`.
     pub wal_dir: Option<PathBuf>,
+    /// Optional dual-key rotation keyring (`ZEP-KEYRING-V1`). When set, the daemon loads the
+    /// active key for minting and trusts the active + previous key for token verification.
+    pub keystore_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -107,6 +110,7 @@ impl std::fmt::Debug for DaemonConfig {
             )
             .field("shm_socket_path", &self.shm_socket_path)
             .field("wal_dir", &self.wal_dir)
+            .field("keystore_path", &self.keystore_path)
             .finish()
     }
 }
@@ -129,6 +133,7 @@ impl DaemonConfig {
             allow_remote_token_exchange: false,
             shm_socket_path: None,
             wal_dir: None,
+            keystore_path: None,
         }
     }
 }
@@ -178,6 +183,7 @@ struct DaemonState {
     worker: PcNativeWorker,
     noise_kp: StaticKeypair,
     root_auth: AuthorityKeypair,
+    trusted_roots: Vec<[u8; 32]>,
     owner_grant_hash: [u8; 32],
     owner_approval_pubkey: [u8; 32],
     approval_required_caps: Vec<u32>,
@@ -245,7 +251,23 @@ impl RunningDaemon {
 
         let worker = PcNativeWorker::new(&cfg.root_dir);
         let noise_kp = StaticKeypair::generate();
-        let root_auth = AuthorityKeypair::generate();
+        let (root_auth, trusted_roots) = match &cfg.keystore_path {
+            Some(path) => {
+                let ring = if path.exists() {
+                    zep_sec::KeyRing::load(path)?
+                } else {
+                    let ring = zep_sec::KeyRing::generate();
+                    ring.save(path)?;
+                    ring
+                };
+                (ring.active().clone(), ring.trusted_roots())
+            }
+            None => {
+                let key = AuthorityKeypair::generate();
+                let roots = vec![key.public_bytes()];
+                (key, roots)
+            }
+        };
         let owner_approval_pubkey = cfg
             .owner_approval_pubkey
             .unwrap_or_else(|| root_auth.public_bytes());
@@ -319,6 +341,7 @@ impl RunningDaemon {
             worker,
             noise_kp: noise_kp.clone(),
             root_auth: root_auth.clone(),
+            trusted_roots,
             owner_grant_hash,
             owner_approval_pubkey,
             approval_required_caps: cfg.approval_required_caps,
@@ -1339,12 +1362,8 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
             Opcode::Auth => {
                 let Some(sess) = noise.as_mut() else { break };
                 let hs_hash = sess.handshake_hash();
-                match verify_auth_with_pop(
-                    &payload,
-                    &state.root_auth.public_bytes(),
-                    &hs_hash,
-                    now_unix(),
-                ) {
+                match verify_auth_with_pop_any(&payload, &state.trusted_roots, &hs_hash, now_unix())
+                {
                     Ok(vc) => {
                         let rps = vc.effective_scope.max_rate_per_sec;
                         rate_limiter = Some(RateLimiter::new(rps));

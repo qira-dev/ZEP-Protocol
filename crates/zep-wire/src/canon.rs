@@ -88,10 +88,13 @@ impl MediaType {
 
 /// One typed payload part inside a `TypedResultPayload`.
 /// When `is_slab == true`, `data` contains a 40-byte encoded [`SlabDescriptor`].
+/// `is_untrusted` marks content originating from an untrusted external source (taint tracking);
+/// it occupies the formerly-reserved byte, so it is wire-compatible with v4 peers (0 = trusted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentPart {
     pub media_type: MediaType,
     pub is_slab: bool,
+    pub is_untrusted: bool,
     pub data: Vec<u8>,
 }
 
@@ -100,6 +103,7 @@ impl ContentPart {
         Self {
             media_type: MediaType::Utf8Text,
             is_slab: false,
+            is_untrusted: false,
             data: s.into().into_bytes(),
         }
     }
@@ -108,6 +112,7 @@ impl ContentPart {
         Self {
             media_type: MediaType::Json,
             is_slab: false,
+            is_untrusted: false,
             data,
         }
     }
@@ -116,6 +121,7 @@ impl ContentPart {
         Self {
             media_type,
             is_slab: false,
+            is_untrusted: false,
             data,
         }
     }
@@ -124,8 +130,15 @@ impl ContentPart {
         Self {
             media_type,
             is_slab: true,
+            is_untrusted: false,
             data: desc.encode().to_vec(),
         }
+    }
+
+    /// Marks this part as originating from an untrusted source (prompt-injection taint tracking).
+    pub fn untrusted(mut self) -> Self {
+        self.is_untrusted = true;
+        self
     }
 }
 
@@ -158,7 +171,7 @@ impl TypedResultPayload {
         for p in &self.parts {
             out.extend_from_slice(&(p.media_type as u16).to_le_bytes());
             out.push(u8::from(p.is_slab));
-            out.push(0u8); // reserved
+            out.push(u8::from(p.is_untrusted)); // v4 reserved byte, now taint flag
             push_bytes(&mut out, &p.data);
         }
         out
@@ -183,7 +196,7 @@ impl TypedResultPayload {
                 return Err(ErrorCode::DecodeError);
             }
             let reserved = r.read_u8()?;
-            if reserved != 0 {
+            if reserved > 1 {
                 return Err(ErrorCode::DecodeError);
             }
             let data = r.read_bytes()?;
@@ -193,6 +206,7 @@ impl TypedResultPayload {
             parts.push(ContentPart {
                 media_type: mt,
                 is_slab: slab_flag == 1,
+                is_untrusted: reserved == 1,
                 data,
             });
         }
@@ -398,6 +412,51 @@ impl ApprovalRespPayload {
 }
 
 // ---------- Canonical Encoders/Decoders for Core Payloads (Cross-Language Parity) ----------
+
+/// Maximum entries a single `CAP_INDEX` page may return.
+pub const MAX_CAP_INDEX_PAGE: u32 = 4096;
+
+/// Optional `CAP_INDEX` request payload: offset-based cursor pagination plus a case-insensitive
+/// substring filter over capability `name` and `tags`. An empty payload requests the full index
+/// (legacy behavior).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapIndexQuery {
+    pub offset: u32,
+    pub limit: u32,
+    pub filter: String,
+}
+
+impl CapIndexQuery {
+    /// Requested page size, defaulting to 256 and clamped to [`MAX_CAP_INDEX_PAGE`].
+    pub fn effective_limit(&self) -> usize {
+        let limit = if self.limit == 0 { 256 } else { self.limit };
+        limit.min(MAX_CAP_INDEX_PAGE) as usize
+    }
+
+    pub fn try_encode_canon(&self) -> Result<Vec<u8>, ErrorCode> {
+        let mut out = Vec::with_capacity(8 + self.filter.len());
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&self.limit.to_le_bytes());
+        push_str(&mut out, &self.filter)?;
+        Ok(out)
+    }
+
+    pub fn decode_canon(buf: &[u8]) -> Result<Self, ErrorCode> {
+        let mut r = CanonReader::new(buf);
+        let offset = r.read_u32()?;
+        let limit = r.read_u32()?;
+        if limit > MAX_CAP_INDEX_PAGE {
+            return Err(ErrorCode::DecodeError);
+        }
+        let filter = r.read_str()?;
+        r.finish()?;
+        Ok(Self {
+            offset,
+            limit,
+            filter,
+        })
+    }
+}
 
 impl CapIndexPayload {
     /// Fallible language-neutral `ZEP-Canon` encoding (`q03`: rejects names/tags above

@@ -16,6 +16,7 @@ HEADER_SIZE = 32
 MAX_FRAME_PAYLOAD = 16 * 1024 * 1024
 MAX_CONTENT_PARTS = 64
 MAX_CAP_INDEX_ENTRIES = 4_096
+MAX_CAP_INDEX_PAGE = 4_096
 MAX_DAG_STEPS = 64
 SLAB_DESCRIPTOR_LEN = 40
 MAX_HTTP_DISCOVERY_BYTES = 1024 * 1024
@@ -272,6 +273,37 @@ class CapIndexEntry:
 
 
 @dataclass(frozen=True)
+class CapIndexQuery:
+    """Optional CAP_INDEX request: offset cursor + case-insensitive name/tags filter."""
+
+    offset: int
+    limit: int
+    filter: str = ""
+
+    def effective_limit(self) -> int:
+        limit = 256 if self.limit == 0 else self.limit
+        return min(limit, MAX_CAP_INDEX_PAGE)
+
+    def encode_canon(self) -> bytes:
+        if self.limit > MAX_CAP_INDEX_PAGE:
+            raise ZepWireError(ErrorCode.PAYLOAD_TOO_LARGE, "CAP_INDEX limit too large")
+        out = bytearray(struct.pack("<II", self.offset, self.limit))
+        _push_str(out, self.filter)
+        return bytes(out)
+
+    @classmethod
+    def decode_canon(cls, buf: bytes) -> "CapIndexQuery":
+        r = _CanonReader(buf)
+        offset = r.read_u32()
+        limit = r.read_u32()
+        if limit > MAX_CAP_INDEX_PAGE:
+            raise ZepWireError(ErrorCode.DECODE_ERROR, "CAP_INDEX limit too large")
+        filter_text = r.read_str()
+        r.finish()
+        return cls(offset, limit, filter_text)
+
+
+@dataclass(frozen=True)
 class CapIndexPayload:
     entries: List[CapIndexEntry]
 
@@ -418,6 +450,7 @@ class ContentPart:
     media_type: MediaType
     is_slab: bool
     data: bytes
+    is_untrusted: bool = False
 
     def text(self) -> str:
         return self.data.decode("utf-8", errors="replace")
@@ -431,7 +464,12 @@ class TypedResultPayload:
     def encode_canon(self) -> bytes:
         out = bytearray(struct.pack("<IH", self.status, len(self.parts)))
         for p in self.parts:
-            out += struct.pack("<HBB", int(p.media_type), 1 if p.is_slab else 0, 0)
+            out += struct.pack(
+                "<HBB",
+                int(p.media_type),
+                1 if p.is_slab else 0,
+                1 if p.is_untrusted else 0,
+            )
             _push_bytes(out, p.data)
         return bytes(out)
 
@@ -452,12 +490,12 @@ class TypedResultPayload:
             if slab_flag > 1:
                 raise ZepWireError(ErrorCode.DECODE_ERROR)
             reserved = r.read_u8()
-            if reserved != 0:
-                raise ZepWireError(ErrorCode.DECODE_ERROR, "non-zero reserved byte")
+            if reserved > 1:
+                raise ZepWireError(ErrorCode.DECODE_ERROR, "invalid taint flag byte")
             data = r.read_bytes()
             if slab_flag == 1 and len(data) != SLAB_DESCRIPTOR_LEN:
                 raise ZepWireError(ErrorCode.DECODE_ERROR)
-            parts.append(ContentPart(mt, slab_flag == 1, data))
+            parts.append(ContentPart(mt, slab_flag == 1, data, reserved == 1))
         r.finish()
         return cls(status, parts)
 

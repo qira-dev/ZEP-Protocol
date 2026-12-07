@@ -18,6 +18,7 @@ All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in 
 - **Zstd payload compression (`flags::COMPRESSED_ZSTD`):** `zepd --enable-zstd` compresses large `RESULT` payloads before AEAD; receivers decrypt first and inflate under a hard 16 MiB cap (`MAX_DECOMPRESSED_BYTES`) that rejects zip bombs with `PayloadTooLarge`. Supported end-to-end by `ZepClient` and covered by roundtrip/bomb unit tests plus a live QUIC/WSS/SHM e2e.
 - **`EXEC_DAG` `$STEP[i]`:** DAG steps may reference the output of any earlier step in the same execution (`$STEP[0]`…), alongside `$PREV`; expansion is bounded by `MAX_FRAME_PAYLOAD`, and unknown/malformed indices fail with `DecodeError`. Covered by daemon unit tests and a live three-step DAG e2e.
 - **MCP wrapping:** `zep wrap-mcp` is an alias for the existing stdio MCP server bridge (`zep mcp-bridge`).
+- **Wire/API completion (Phase 4):** `CAP_INDEX` accepts an optional `CapIndexQuery` (`offset`, `limit`, case-insensitive `filter` over name/tags; default page 256, hard page cap 4096) and `ZepClient::cap_index_page` consumes it. `ContentPart`'s former reserved byte is now a taint flag (`is_untrusted`, values 0/1; 2+ rejected) across Rust/Python/TS. Capabilities advertise a `read-only` tag for side-effect-free, retry-safe operations.
 
 ## [5.0.0] — 2026-12-07
 

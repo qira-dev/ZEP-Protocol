@@ -697,13 +697,34 @@ impl ZepClient {
     }
 
     pub async fn cap_index(&mut self) -> Result<CapIndexPayload, NetError> {
+        self.cap_index_raw(&[]).await
+    }
+
+    /// Fetches one page of the server-side filtered capability index (offset-based cursor).
+    pub async fn cap_index_page(
+        &mut self,
+        offset: u32,
+        limit: u32,
+        filter: &str,
+    ) -> Result<CapIndexPayload, NetError> {
+        let query = zep_wire::CapIndexQuery {
+            offset,
+            limit,
+            filter: filter.to_owned(),
+        }
+        .try_encode_canon()
+        .map_err(NetError::Wire)?;
+        self.cap_index_raw(&query).await
+    }
+
+    async fn cap_index_raw(&mut self, query: &[u8]) -> Result<CapIndexPayload, NetError> {
         let sid = self.alloc_stream_id();
         self.send_e2ee(
             Opcode::CapIndex,
             flags::END_STREAM | flags::CODEC_CANON,
             Lane::Interactive,
             sid,
-            &[],
+            query,
         )
         .await?;
         let (frame, pt) = self.recv_e2ee().await?;

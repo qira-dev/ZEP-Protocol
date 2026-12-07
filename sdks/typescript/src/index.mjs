@@ -328,6 +328,32 @@ class CanonReader {
   }
 }
 
+export const MAX_CAP_INDEX_PAGE = 4096;
+
+export function encodeCapIndexQueryCanon(query) {
+  const w = new CanonWriter();
+  const limit = Number(query.limit ?? 0);
+  if (limit > MAX_CAP_INDEX_PAGE) {
+    throw new ZepWireError(ErrorCode.PAYLOAD_TOO_LARGE, "CAP_INDEX limit too large");
+  }
+  w.u32(Number(query.offset ?? 0));
+  w.u32(limit);
+  w.str(query.filter ?? "");
+  return w.finish();
+}
+
+export function decodeCapIndexQueryCanon(buf) {
+  const r = new CanonReader(buf);
+  const offset = r.u32();
+  const limit = r.u32();
+  if (limit > MAX_CAP_INDEX_PAGE) {
+    throw new ZepWireError(ErrorCode.DECODE_ERROR, "CAP_INDEX limit too large");
+  }
+  const filter = r.str();
+  r.finish();
+  return { offset, limit, filter };
+}
+
 export function encodeCapIndexCanon(payload) {
   const w = new CanonWriter();
   w.u32(payload.entries.length);
@@ -446,7 +472,7 @@ export function encodeTypedResultCanon(res) {
   for (const p of res.parts) {
     w.u16(p.mediaType);
     w.u8(p.isSlab ? 1 : 0);
-    w.u8(0);
+    w.u8(p.isUntrusted ? 1 : 0);
     w.bytes(p.data);
   }
   return w.finish();
@@ -470,14 +496,19 @@ export function decodeTypedResultCanon(buf) {
       throw new ZepWireError(ErrorCode.DECODE_ERROR);
     }
     const reserved = r.u8();
-    if (reserved !== 0) {
-      throw new ZepWireError(ErrorCode.DECODE_ERROR, "non-zero reserved byte");
+    if (reserved > 1) {
+      throw new ZepWireError(ErrorCode.DECODE_ERROR, "invalid taint flag byte");
     }
     const data = r.bytes();
     if (slabFlag === 1 && data.length !== SLAB_DESCRIPTOR_LEN) {
       throw new ZepWireError(ErrorCode.DECODE_ERROR);
     }
-    parts.push({ mediaType, isSlab: slabFlag === 1, data });
+    parts.push({
+      mediaType,
+      isSlab: slabFlag === 1,
+      isUntrusted: reserved === 1,
+      data,
+    });
   }
   r.finish();
   return { status, parts };

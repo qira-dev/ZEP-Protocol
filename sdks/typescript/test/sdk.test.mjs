@@ -16,6 +16,7 @@ import {
   decodeApprovalReqCanon,
   decodeApprovalRespCanon,
   decodeCapIndexCanon,
+  decodeCapIndexQueryCanon,
   decodeCapSchemaCanon,
   decodeErrorPayload,
   decodeEventCanon,
@@ -33,6 +34,7 @@ import {
   encodeApprovalReqCanon,
   encodeApprovalRespCanon,
   encodeCapIndexCanon,
+  encodeCapIndexQueryCanon,
   encodeCapSchemaCanon,
   encodeErrorPayload,
   encodeEventCanon,
@@ -163,11 +165,13 @@ test("All 11 normative ZEP-Canon payloads match spec/vectors/*.bin byte-for-byte
           {
             mediaType: MediaType.UTF8_TEXT,
             isSlab: false,
+            isUntrusted: false,
             data: enc.encode("captured 1920x1080"),
           },
           {
             mediaType: MediaType.IMAGE_PNG,
             isSlab: false,
+            isUntrusted: false,
             data: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
           },
         ],
@@ -313,6 +317,9 @@ test("Audit regressions: integer bounds, UTF-8 truncation, new codecs, binary fr
   assert.deepEqual(decodeErrorPayload(encodeErrorPayload(errObj)), errObj);
   const wu = { streamId: 3, creditDelta: 4096 };
   assert.deepEqual(decodeWindowUpdate(encodeWindowUpdate(wu)), wu);
+  const ciq = { offset: 2, limit: 16, filter: "fs" };
+  assert.deepEqual(decodeCapIndexQueryCanon(encodeCapIndexQueryCanon(ciq)), ciq);
+  assert.throws(() => encodeCapIndexQueryCanon({ offset: 0, limit: 0xffff, filter: "" }));
   const res = { jobId: 99n, byteOffset: 1024n };
   assert.deepEqual(decodeResumePayload(encodeResumePayload(res)), res);
   const sd = { length: 12345n, blake3: filled(0xaa, 32) };

@@ -152,3 +152,44 @@ fn outbound_adapters_import_mcp_and_utcp_manifests() {
         .handle_jsonrpc_opt(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
         .is_none());
 }
+
+#[test]
+fn cap_index_advertises_read_only_idempotent_hint() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap()
+        .to_path_buf();
+    let worker = PcNativeWorker::new(repo_root);
+    let idx = worker.registry().index_payload();
+    let read_only = |id: u32| {
+        idx.entries
+            .iter()
+            .find(|e| e.cap_id == id)
+            .map(|e| e.tags.split(',').any(|t| t == "read-only"))
+            .unwrap_or(false)
+    };
+
+    for id in [
+        zep_bridge::CAP_PING,
+        zep_bridge::CAP_PC_LIST,
+        zep_bridge::CAP_PC_READ,
+        zep_bridge::CAP_PC_GREP,
+        zep_bridge::CAP_PC_SYS,
+        zep_bridge::CAP_PC_JOB_STATUS,
+        zep_bridge::CAP_PC_JOB_LOGS,
+        zep_bridge::CAP_PC_PROJECTS,
+    ] {
+        assert!(read_only(id), "cap {id} must advertise read-only");
+    }
+    for id in [
+        zep_bridge::CAP_PC_WRITE,
+        zep_bridge::CAP_PC_EDIT,
+        zep_bridge::CAP_PC_SHELL,
+        zep_bridge::CAP_PC_JOB_START,
+        zep_bridge::CAP_PC_JOB_INPUT,
+        zep_bridge::CAP_PC_JOB_KILL,
+    ] {
+        assert!(!read_only(id), "cap {id} must not advertise read-only");
+    }
+}

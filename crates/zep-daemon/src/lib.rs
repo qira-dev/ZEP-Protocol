@@ -1526,10 +1526,41 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 let (Some(sess), Some(vc)) = (noise.as_mut(), verified_cap.as_ref()) else {
                     break;
                 };
-                let idx: CapIndexPayload = state
+                let mut idx: CapIndexPayload = state
                     .worker
                     .registry()
                     .filtered_index_payload(&vc.effective_scope.cap_ids);
+                // Optional CAP_INDEX query: offset/limit page + case-insensitive name/tags filter.
+                if use_canon && !payload.is_empty() {
+                    match zep_wire::CapIndexQuery::decode_canon(&payload) {
+                        Ok(q) => {
+                            let needle = q.filter.to_ascii_lowercase();
+                            let entries: Vec<_> = idx
+                                .entries
+                                .into_iter()
+                                .filter(|e| {
+                                    needle.is_empty()
+                                        || e.name.to_ascii_lowercase().contains(&needle)
+                                        || e.tags.to_ascii_lowercase().contains(&needle)
+                                })
+                                .skip(q.offset as usize)
+                                .take(q.effective_limit())
+                                .collect();
+                            idx.entries = entries;
+                        }
+                        Err(code) => {
+                            send_e2ee_error(
+                                &mut transport,
+                                sess,
+                                hdr.stream_id,
+                                code,
+                                "invalid CAP_INDEX query",
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                }
                 let bytes = if use_canon {
                     match idx.try_encode_canon() {
                         Ok(b) => b,

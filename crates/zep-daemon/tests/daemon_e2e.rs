@@ -1003,6 +1003,17 @@ async fn zep_client_unified_e2e_over_quic_wss_shm_and_wal_resume() {
         assert_eq!(client.heartbeat(b"hi-client").await.unwrap(), b"hi-client");
         let idx = client.cap_index().await.unwrap();
         let read_entry = idx.entries.iter().find(|e| e.name == "pc_read").unwrap();
+        // Server-side CAP_INDEX filter + offset pagination (1-entry page).
+        let page = client.cap_index_page(0, 1, "pc_read").await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name, "pc_read");
+        assert_eq!(page.entries[0].schema_blake3, read_entry.schema_blake3);
+        let page2 = client.cap_index_page(0, 10, "").await.unwrap();
+        assert_eq!(page2.entries.len(), idx.entries.len());
+        assert!(page2
+            .entries
+            .iter()
+            .any(|e| e.cap_id == page.entries[0].cap_id));
         let schema = client.cap_schema(read_entry.cap_id).await.unwrap();
         assert_eq!(schema.schema_blake3, read_entry.schema_blake3);
 

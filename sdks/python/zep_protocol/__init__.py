@@ -9,6 +9,7 @@ from .canon import (
     ApprovalRespPayload,
     CapIndexEntry,
     CapIndexPayload,
+    CapIndexQuery,
     CapSchemaResponse,
     ContentPart,
     DagStep,

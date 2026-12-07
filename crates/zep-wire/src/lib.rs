@@ -5,8 +5,9 @@ pub mod compression;
 
 pub use canon::{
     decode_tlv_extensions, encode_tlv_extensions, ApprovalReqPayload, ApprovalRespPayload,
-    CodecKind, ContentPart, EventPayload, MediaType, ProgressPayload, SubscribePayload,
-    TlvExtension, TypedResultPayload, MAX_CONTENT_PARTS, MAX_TLV_EXTENSIONS,
+    CapIndexQuery, CodecKind, ContentPart, EventPayload, MediaType, ProgressPayload,
+    SubscribePayload, TlvExtension, TypedResultPayload, MAX_CAP_INDEX_PAGE, MAX_CONTENT_PARTS,
+    MAX_TLV_EXTENSIONS,
 };
 pub use compression::{zstd_compress, zstd_decompress, MAX_DECOMPRESSED_BYTES};
 
@@ -16,6 +17,8 @@ pub const ZEP_MAGIC: [u8; 4] = *b"ZEP\0";
 pub const ZEP_VERSION: u8 = 1;
 pub const HEADER_SIZE: usize = 32;
 pub const MAX_FRAME_PAYLOAD: u32 = 16 * 1024 * 1024;
+/// Capability tag advertising a side-effect-free, idempotent (safe-to-retry) operation.
+pub const TAG_READ_ONLY: &str = "read-only";
 
 pub mod flags {
     pub const NONE: u8 = 0x00;
@@ -1247,6 +1250,35 @@ mod tests {
             u16::MAX as usize
         );
 
+        // 3b. CAP_INDEX query pagination/filter round-trips and enforces the page ceiling.
+        let query = CapIndexQuery {
+            offset: 2,
+            limit: 16,
+            filter: "fs".into(),
+        };
+        assert_eq!(
+            CapIndexQuery::decode_canon(&query.try_encode_canon().unwrap()),
+            Ok(query.clone())
+        );
+        assert_eq!(query.effective_limit(), 16);
+        assert_eq!(
+            CapIndexQuery {
+                offset: 0,
+                limit: 0,
+                filter: String::new()
+            }
+            .effective_limit(),
+            256
+        );
+        let mut bad_limit = Vec::new();
+        bad_limit.extend_from_slice(&0u32.to_le_bytes());
+        bad_limit.extend_from_slice(&(MAX_CAP_INDEX_PAGE + 1).to_le_bytes());
+        bad_limit.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            CapIndexQuery::decode_canon(&bad_limit),
+            Err(ErrorCode::DecodeError)
+        );
+
         // 4. ErrorPayload rejects trailing bytes.
         let mut padded = ErrorPayload {
             code: ErrorCode::BadCrc,
@@ -1280,9 +1312,12 @@ mod tests {
         .encode();
         assert_eq!(FrameHeader::decode(&bad_flag2), Err(ErrorCode::DecodeError));
 
-        // 6. TypedResultPayload rejects non-zero reserved byte.
+        // 6. TypedResultPayload: reserved byte is now the taint flag (0/1); 2+ is rejected.
         let mut typed_raw = TypedResultPayload::ok_text("hi").encode_canon();
-        typed_raw[9] = 0x01; // reserved byte
+        typed_raw[9] = 0x01; // untrusted taint flag
+        let decoded = TypedResultPayload::decode_canon(&typed_raw).unwrap();
+        assert!(decoded.parts[0].is_untrusted);
+        typed_raw[9] = 0x02;
         assert_eq!(
             TypedResultPayload::decode_canon(&typed_raw),
             Err(ErrorCode::DecodeError)

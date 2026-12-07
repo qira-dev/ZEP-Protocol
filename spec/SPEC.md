@@ -14,7 +14,7 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, and **MAY** in t
 ZEP defines a **transport-agnostic, language-agnostic, LLM-provider-agnostic, capability-secured binary execution protocol** for AI agents and tool providers. Any conforming client or server—implemented in Rust, Python, TypeScript/Node.js, Go, C, or C++—MUST interoperate purely from this specification and `spec/vectors/*.bin`.
 
 1. **Single Binary Wire Contract (`ZEP-Canon` + optional `rkyv`):** Every transport binding carries the exact same 32-byte little-endian header followed by raw binary payload bytes (zero JSON-RPC wrapper, zero Base64 inflation). `ZEP-Canon` (`flags::CODEC_CANON = 0x40`) is the normative language-neutral binary codec; `rkyv` + `bytecheck` is an optional Rust-to-Rust zero-copy local fast path.
-2. **Progressive Discovery, Multimodal Types & Batched Execution:** Capabilities are indexed via compact `CAP_INDEX` digests, fetched on-demand via `CAP_SCHEMA`, chained server-side via `EXEC_DAG` (`$PREV` = previous step output, `$STEP[i]` = output of step `i` in the same DAG, both expanded under the `MAX_FRAME_PAYLOAD` cap), and returned as typed multimodal `TypedResultPayload` parts (`UTF-8`, `JSON`, `PNG`, `JPEG`, `WEBP`, `PDF`, `WAV`, `Arrow IPC`, `F_SEAL_WRITE` Slabs).
+2. **Progressive Discovery, Multimodal Types & Batched Execution:** Capabilities are indexed via compact `CAP_INDEX` digests (optionally paginated/filtered by a `CapIndexQuery` on the request payload), fetched on-demand via `CAP_SCHEMA`, chained server-side via `EXEC_DAG` (`$PREV` = previous step output, `$STEP[i]` = output of step `i` in the same DAG, both expanded under the `MAX_FRAME_PAYLOAD` cap), and returned as typed multimodal `TypedResultPayload` parts (`UTF-8`, `JSON`, `PNG`, `JPEG`, `WEBP`, `PDF`, `WAV`, `Arrow IPC`, `F_SEAL_WRITE` Slabs). A `ContentPart` taint byte marks content from untrusted sources, and capabilities advertising the `read-only` tag are side-effect-free and safe to retry.
 3. **Non-Optional Cryptographic Integrity:** End-to-end encryption (`Noise_IK` / `Noise_XX`), offline-attenuated `Ed25519` capability tokens (`zep-cap`), constant-time `BLAKE3` schema-hash pinning, and cryptographic `Ed25519` Human-in-the-Loop approvals (`APPROVAL_REQ` / `APPROVAL_RESP`) are first-class protocol primitives.
 4. **Zero-MCP Direct LLM Interoperability & Standard Discovery:** Standalone `zepd` services advertise endpoints and cryptographic identities via `GET /.well-known/zep.json` (remote) and `$XDG_RUNTIME_DIR/zep/services.d/*.json` (local), exchange owner/OAuth grants at `POST /zep/token`, and project capabilities directly into Gemini, Anthropic Claude, OpenAI, and Ollama function-calling APIs without MCP or UTCP.
 
@@ -100,11 +100,12 @@ All integers are unsigned little-endian. Primitive helpers:
 | Payload | Exact `ZEP-Canon` / Wire Byte Layout | Golden Vector |
 | :--- | :--- | :--- |
 | `CapIndexPayload` | `u32 count` (`<= 4096`) `|| count * (u32 cap_id || hash32 schema_blake3 || str name || str tags)` | `spec/vectors/cap_index_canon.bin` |
+| `CapIndexQuery` (optional request payload) | `u32 offset || u32 limit` (`0 = default 256`, max `4096`) `|| str filter` (case-insensitive substring over name/tags) | — |
 | `CapSchemaResponse` | `u32 cap_id || hash32 schema_blake3 || bytes schema_bytes` | `spec/vectors/cap_schema_canon.bin` |
 | `ExecRequest` | `u32 cap_id || hash32 schema_blake3 || u128 idempotency_key || bytes arg` | `spec/vectors/exec_canon.bin` |
 | `ExecDagRequest` | `u128 idempotency_key || u32 count` (`<= 64`) `|| count * (u32 cap_id || hash32 schema_blake3 || bytes arg)` | `spec/vectors/exec_dag_canon.bin` |
 | `ResultPayload` | `u32 status || bytes body` | `spec/vectors/result_canon.bin` |
-| `TypedResultPayload` | `u32 status || u16 count` (`<= 64`) `|| count * (u16 media_type || u8 is_slab [0..=1] || u8 reserved [0] || bytes data)` | `spec/vectors/typed_result_canon.bin` |
+| `TypedResultPayload` | `u32 status || u16 count` (`<= 64`) `|| count * (u16 media_type || u8 is_slab [0..=1] || u8 taint [0..=1] || bytes data)` | `spec/vectors/typed_result_canon.bin` |
 | `ProgressPayload` | `u32 stream_id || u64 completed || u64 total || str stage` | `spec/vectors/progress_canon.bin` |
 | `SubscribePayload` | `u32 sub_id || u8 unsubscribe [0..=1] || str uri` | `spec/vectors/subscribe_canon.bin` |
 | `EventPayload` | `u32 sub_id || u64 revision || u16 media_type || str uri || bytes data` | `spec/vectors/event_canon.bin` |

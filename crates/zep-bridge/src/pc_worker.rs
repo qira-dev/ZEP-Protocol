@@ -72,34 +72,34 @@ impl PcNativeWorker {
         reg.register(
             CAP_PING,
             "ping",
-            "sys,health",
+            "sys,health,read-only",
             br#"{"type":"object","properties":{}}"#.to_vec(),
         );
         reg.register(
             CAP_PC_LIST,
             "pc_list",
-            "fs,dir,list",
+            "fs,dir,list,read-only",
             br#"{"type":"object","properties":{"path":{"type":"string"},"cwd":{"type":"string"}}}"#
                 .to_vec(),
         );
         reg.register(
             CAP_PC_READ,
             "pc_read",
-            "fs,read,file,image,pdf",
+            "fs,read,file,image,pdf,read-only",
             br#"{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"cwd":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"page":{"type":"integer"},"as_image":{"type":"boolean"}}}"#
                 .to_vec(),
         );
         reg.register(
             CAP_PC_GREP,
             "pc_grep",
-            "fs,search,grep,regex",
+            "fs,search,grep,regex,read-only",
             br#"{"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}}}"#
                 .to_vec(),
         );
         reg.register(
             CAP_PC_SYS,
             "pc_sys",
-            "sys,info,metrics,guidelines",
+            "sys,info,metrics,guidelines,read-only",
             br#"{"type":"object","properties":{"what":{"type":"string"},"cwd":{"type":"string"}}}"#
                 .to_vec(),
         );
@@ -134,13 +134,13 @@ impl PcNativeWorker {
         reg.register(
             CAP_PC_JOB_STATUS,
             "pc_job_status",
-            "exec,job,status",
+            "exec,job,status,read-only",
             br#"{"type":"object","properties":{"id":{"type":"string"}}}"#.to_vec(),
         );
         reg.register(
             CAP_PC_JOB_LOGS,
             "pc_job_logs",
-            "exec,job,logs",
+            "exec,job,logs,read-only",
             br#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"tail_bytes":{"type":"integer"},"offset":{"type":"integer"}}}"#
                 .to_vec(),
         );
@@ -161,7 +161,7 @@ impl PcNativeWorker {
         reg.register(
             CAP_PC_PROJECTS,
             "pc_projects",
-            "fs,projects,workspace",
+            "fs,projects,workspace,read-only",
             br#"{"type":"object","properties":{"cwd":{"type":"string"}}}"#.to_vec(),
         );
         Self {

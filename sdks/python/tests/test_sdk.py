@@ -21,6 +21,7 @@ from zep_protocol import (  # noqa: E402
     ApprovalRespPayload,
     CapIndexEntry,
     CapIndexPayload,
+    CapIndexQuery,
     CapSchemaResponse,
     ContentPart,
     DagStep,
@@ -205,6 +206,10 @@ class TestGoldenVectors(unittest.TestCase):
         self.assertEqual(ErrorPayload.decode(ep.encode()), ep)
         wu = WindowUpdatePayload(3, 4096)
         self.assertEqual(WindowUpdatePayload.decode(wu.encode()), wu)
+        q = CapIndexQuery(offset=2, limit=16, filter="fs")
+        self.assertEqual(CapIndexQuery.decode_canon(q.encode_canon()), q)
+        with self.assertRaises(ZepWireError):
+            CapIndexQuery(0, 0xFFFF, "").encode_canon()
         rp = ResumePayload(99, 1024)
         self.assertEqual(ResumePayload.decode(rp.encode()), rp)
         sd = SlabDescriptor(12345, bytes([0xAA]) * 32)

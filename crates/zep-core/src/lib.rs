@@ -2,13 +2,19 @@
 
 pub mod dag;
 pub mod flow;
+pub mod ops;
 pub mod pubsub;
+pub mod stream;
 pub mod wal;
 
 pub use dag::{DagRunner, DEFAULT_MAX_DAG_OUTPUT_BYTES, MAX_DAG_STEPS};
 pub use flow::{FlowController, PriorityScheduler, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW};
+pub use ops::{
+    AuditLogger, AuditRecord, BreakerState, CircuitBreaker, TenantQuotaLimits, TenantQuotaTracker,
+};
 pub use pubsub::{SubscriptionBroker, MAX_SUBSCRIPTIONS_PER_SESSION};
-pub use wal::{JobMeta, JobWal, ResumeChunk};
+pub use stream::{CancelOutcome, DrainInfo, StreamState, StreamTable, MAX_CONCURRENT_STREAMS};
+pub use wal::{InMemoryJobStore, JobMeta, JobStore, JobWal, ResumeChunk};
 
 use std::collections::HashMap;
 use zep_wire::{schema_hash, CapIndexEntry, CapIndexPayload, CapSchemaResponse, ErrorCode, Opcode};

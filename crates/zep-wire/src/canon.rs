@@ -758,3 +758,167 @@ pub fn decode_tlv_extensions(buf: &[u8]) -> Result<Vec<TlvExtension>, ErrorCode>
     r.finish()?;
     Ok(out)
 }
+
+/// Well-known TLV extension tags. Tags with bit 15 (`CRITICAL_MASK`) set MUST be rejected if
+/// unrecognized; non-critical tags MUST be skipped safely for forward compatibility.
+pub mod tlv_tags {
+    pub const TRACEPARENT: u16 = 0x0001;
+    pub const RETRYABLE: u16 = 0x0002;
+    pub const RETRY_AFTER_MS: u16 = 0x0003;
+    pub const FAILED_STEP: u16 = 0x0004;
+    pub const CRITICAL_MASK: u16 = 0x8000;
+}
+
+/// Validates decoded TLV extensions against `supported_critical_tags`: rejects any unknown
+/// critical tag (`tag & 0x8000 != 0`), while allowing unknown non-critical tags to be skipped.
+pub fn validate_tlv_extensions(
+    exts: &[TlvExtension],
+    supported_critical_tags: &[u16],
+) -> Result<(), ErrorCode> {
+    for e in exts {
+        if (e.tag & tlv_tags::CRITICAL_MASK) != 0 && !supported_critical_tags.contains(&e.tag) {
+            return Err(ErrorCode::DecodeError);
+        }
+    }
+    Ok(())
+}
+
+/// Capability bitmask negotiated in `HELLO` (`HelloCapabilitiesPayload`).
+pub mod hello_caps {
+    pub const TLV_EXTENSIONS: u64 = 1 << 0;
+    pub const ZSTD_COMPRESSION: u64 = 1 << 1;
+    pub const SEALED_SLABS: u64 = 1 << 2;
+    pub const CAP_INDEX_PAGINATION: u64 = 1 << 3;
+    pub const STREAM_FSM: u64 = 1 << 4;
+    pub const GRACEFUL_DRAIN: u64 = 1 << 5;
+    pub const PQ_HYBRID_READY: u64 = 1 << 6;
+}
+
+/// Cipher suite identifier negotiated in `HELLO` (reserves hybrid PQ suite for v5.0+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum CipherSuite {
+    NoiseIkX25519ChaChaPolyBlake3 = 1,
+    NoiseXxX25519ChaChaPolyBlake3 = 2,
+    HybridX25519MlKem768ChaChaPolyBlake3 = 3,
+}
+
+impl CipherSuite {
+    pub fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::NoiseIkX25519ChaChaPolyBlake3),
+            2 => Some(Self::NoiseXxX25519ChaChaPolyBlake3),
+            3 => Some(Self::HybridX25519MlKem768ChaChaPolyBlake3),
+            _ => None,
+        }
+    }
+}
+
+/// Forward-extensible `HELLO` capability negotiation payload (`ZEP-Canon`).
+/// Layout: `u8 wire_version || u8 codec_mask || u16 cipher_suite || u64 capabilities || tlv_block`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloCapabilitiesPayload {
+    pub wire_version: u8,
+    pub codec_mask: u8,
+    pub cipher_suite: CipherSuite,
+    pub capabilities: u64,
+    pub extensions: Vec<TlvExtension>,
+}
+
+impl HelloCapabilitiesPayload {
+    pub fn encode_canon(&self) -> Vec<u8> {
+        let tlv = encode_tlv_extensions(&self.extensions);
+        let mut out = Vec::with_capacity(12 + tlv.len());
+        out.push(self.wire_version);
+        out.push(self.codec_mask);
+        out.extend_from_slice(&(self.cipher_suite as u16).to_le_bytes());
+        out.extend_from_slice(&self.capabilities.to_le_bytes());
+        out.extend_from_slice(&tlv);
+        out
+    }
+
+    pub fn decode_canon(buf: &[u8]) -> Result<Self, ErrorCode> {
+        if buf.len() < 14 {
+            return Err(ErrorCode::DecodeError);
+        }
+        let wire_version = buf[0];
+        let codec_mask = buf[1];
+        let suite_raw = u16::from_le_bytes([buf[2], buf[3]]);
+        let cipher_suite = CipherSuite::from_u16(suite_raw).ok_or(ErrorCode::DecodeError)?;
+        let capabilities = u64::from_le_bytes([
+            buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+        ]);
+        let extensions = decode_tlv_extensions(&buf[12..])?;
+        Ok(Self {
+            wire_version,
+            codec_mask,
+            cipher_suite,
+            capabilities,
+            extensions,
+        })
+    }
+
+    /// Computes the negotiated intersection of capabilities & codecs between two peers.
+    pub fn negotiate(&self, peer: &Self) -> Result<(u8, u64), ErrorCode> {
+        if self.wire_version != peer.wire_version {
+            return Err(ErrorCode::UnsupportedVersion);
+        }
+        let common_codecs = self.codec_mask & peer.codec_mask;
+        if common_codecs == 0 {
+            return Err(ErrorCode::DecodeError);
+        }
+        Ok((common_codecs, self.capabilities & peer.capabilities))
+    }
+}
+
+#[cfg(test)]
+mod hello_tlv_tests {
+    use super::*;
+
+    #[test]
+    fn hello_capabilities_roundtrip_negotiate_and_critical_tlv() {
+        let client = HelloCapabilitiesPayload {
+            wire_version: crate::ZEP_VERSION,
+            codec_mask: 0x03, // Canon + rkyv
+            cipher_suite: CipherSuite::NoiseIkX25519ChaChaPolyBlake3,
+            capabilities: hello_caps::TLV_EXTENSIONS
+                | hello_caps::ZSTD_COMPRESSION
+                | hello_caps::STREAM_FSM
+                | hello_caps::GRACEFUL_DRAIN,
+            extensions: vec![TlvExtension {
+                tag: tlv_tags::TRACEPARENT,
+                value: b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_vec(),
+            }],
+        };
+        let raw = client.encode_canon();
+        let decoded = HelloCapabilitiesPayload::decode_canon(&raw).unwrap();
+        assert_eq!(decoded, client);
+
+        let server = HelloCapabilitiesPayload {
+            wire_version: crate::ZEP_VERSION,
+            codec_mask: 0x01, // Canon only
+            cipher_suite: CipherSuite::NoiseIkX25519ChaChaPolyBlake3,
+            capabilities: hello_caps::TLV_EXTENSIONS | hello_caps::STREAM_FSM,
+            extensions: vec![],
+        };
+        let (codecs, caps) = client.negotiate(&server).unwrap();
+        assert_eq!(codecs, 0x01);
+        assert_eq!(caps, hello_caps::TLV_EXTENSIONS | hello_caps::STREAM_FSM);
+
+        // Unknown non-critical tag is allowed; unknown critical tag (bit 15) MUST be rejected
+        let ok_ext = vec![TlvExtension {
+            tag: 0x00FF,
+            value: vec![1],
+        }];
+        assert!(validate_tlv_extensions(&ok_ext, &[]).is_ok());
+        let crit_ext = vec![TlvExtension {
+            tag: tlv_tags::CRITICAL_MASK | 0x0001,
+            value: vec![1],
+        }];
+        assert_eq!(
+            validate_tlv_extensions(&crit_ext, &[]),
+            Err(ErrorCode::DecodeError)
+        );
+        assert!(validate_tlv_extensions(&crit_ext, &[tlv_tags::CRITICAL_MASK | 0x0001]).is_ok());
+    }
+}

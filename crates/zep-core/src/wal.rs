@@ -312,9 +312,177 @@ impl JobWal {
     }
 }
 
+/// Pluggable job-persistence backend for `RESUME(job_id, byte_offset)` and `idempotency_key`
+/// deduplication. Local single-node deployments use [`JobWal`]; multi-replica distributed
+/// deployments can plug in Redis/S3/Postgres backends implementing this exact trait.
+pub trait JobStore: Send {
+    fn create_or_dedup(
+        &mut self,
+        idempotency_key: u128,
+        cap_id: u32,
+    ) -> Result<(u64, bool), ErrorCode>;
+    fn append_output(&mut self, job_id: u64, chunk: &[u8]) -> Result<u64, ErrorCode>;
+    fn mark_completed(&mut self, job_id: u64, exit_status: u32) -> Result<(), ErrorCode>;
+    fn get_meta(&self, job_id: u64) -> Option<JobMeta>;
+    fn read_from_offset(
+        &self,
+        job_id: u64,
+        byte_offset: u64,
+        max_bytes: usize,
+    ) -> Result<ResumeChunk, ErrorCode>;
+}
+
+impl JobStore for JobWal {
+    fn create_or_dedup(
+        &mut self,
+        idempotency_key: u128,
+        cap_id: u32,
+    ) -> Result<(u64, bool), ErrorCode> {
+        JobWal::create_or_dedup(self, idempotency_key, cap_id).map_err(|_| ErrorCode::ExecFailed)
+    }
+
+    fn append_output(&mut self, job_id: u64, chunk: &[u8]) -> Result<u64, ErrorCode> {
+        JobWal::append_output(self, job_id, chunk)
+    }
+
+    fn mark_completed(&mut self, job_id: u64, exit_status: u32) -> Result<(), ErrorCode> {
+        JobWal::mark_completed(self, job_id, exit_status)
+    }
+
+    fn get_meta(&self, job_id: u64) -> Option<JobMeta> {
+        JobWal::get_meta(self, job_id).cloned()
+    }
+
+    fn read_from_offset(
+        &self,
+        job_id: u64,
+        byte_offset: u64,
+        max_bytes: usize,
+    ) -> Result<ResumeChunk, ErrorCode> {
+        JobWal::read_from_offset(self, job_id, byte_offset, max_bytes)
+    }
+}
+
+/// Bounded in-memory [`JobStore`] implementation for ephemeral sessions and unit/integration tests.
+#[derive(Debug, Default)]
+pub struct InMemoryJobStore {
+    next_job_id: u64,
+    jobs: HashMap<u64, (JobMeta, Vec<u8>)>,
+    idempotency_index: HashMap<u128, u64>,
+}
+
+impl InMemoryJobStore {
+    pub fn new() -> Self {
+        Self {
+            next_job_id: 1,
+            jobs: HashMap::new(),
+            idempotency_index: HashMap::new(),
+        }
+    }
+}
+
+impl JobStore for InMemoryJobStore {
+    fn create_or_dedup(
+        &mut self,
+        idempotency_key: u128,
+        cap_id: u32,
+    ) -> Result<(u64, bool), ErrorCode> {
+        if let Some(&existing) = self.idempotency_index.get(&idempotency_key) {
+            return Ok((existing, true));
+        }
+        if self.jobs.len() >= MAX_WAL_JOBS {
+            return Err(ErrorCode::FlowControlViolation);
+        }
+        let job_id = self.next_job_id.max(1);
+        self.next_job_id = job_id + 1;
+        self.idempotency_index.insert(idempotency_key, job_id);
+        self.jobs.insert(
+            job_id,
+            (
+                JobMeta {
+                    job_id,
+                    cap_id,
+                    idempotency_key,
+                    total_bytes: 0,
+                    completed: false,
+                    exit_status: 0,
+                },
+                Vec::new(),
+            ),
+        );
+        Ok((job_id, false))
+    }
+
+    fn append_output(&mut self, job_id: u64, chunk: &[u8]) -> Result<u64, ErrorCode> {
+        let (meta, buf) = self.jobs.get_mut(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        let new_total = meta
+            .total_bytes
+            .checked_add(chunk.len() as u64)
+            .ok_or(ErrorCode::PayloadTooLarge)?;
+        if new_total > MAX_WAL_FILE_BYTES {
+            return Err(ErrorCode::PayloadTooLarge);
+        }
+        buf.extend_from_slice(chunk);
+        meta.total_bytes = new_total;
+        Ok(new_total)
+    }
+
+    fn mark_completed(&mut self, job_id: u64, exit_status: u32) -> Result<(), ErrorCode> {
+        let (meta, _) = self.jobs.get_mut(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        meta.completed = true;
+        meta.exit_status = exit_status;
+        Ok(())
+    }
+
+    fn get_meta(&self, job_id: u64) -> Option<JobMeta> {
+        self.jobs.get(&job_id).map(|(m, _)| m.clone())
+    }
+
+    fn read_from_offset(
+        &self,
+        job_id: u64,
+        byte_offset: u64,
+        max_bytes: usize,
+    ) -> Result<ResumeChunk, ErrorCode> {
+        let (meta, buf) = self.jobs.get(&job_id).ok_or(ErrorCode::JobNotFound)?;
+        if byte_offset > meta.total_bytes {
+            return Err(ErrorCode::DecodeError);
+        }
+        let off = byte_offset as usize;
+        let to_read = (buf.len() - off)
+            .min(max_bytes)
+            .min(zep_wire::MAX_FRAME_PAYLOAD as usize);
+        Ok(ResumeChunk {
+            job_id,
+            offset: byte_offset,
+            next_offset: byte_offset + to_read as u64,
+            completed: meta.completed,
+            exit_status: meta.exit_status,
+            data: buf[off..off + to_read].to_vec(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_memory_job_store_matches_job_store_trait_contract() {
+        let mut store: Box<dyn JobStore> = Box::new(InMemoryJobStore::new());
+        let (id1, dup1) = store.create_or_dedup(0xCAFE, 3).unwrap();
+        assert!(!dup1);
+        let (id2, dup2) = store.create_or_dedup(0xCAFE, 3).unwrap();
+        assert!(dup2);
+        assert_eq!(id1, id2);
+        assert_eq!(store.append_output(id1, b"hello ").unwrap(), 6);
+        assert_eq!(store.append_output(id1, b"world").unwrap(), 11);
+        store.mark_completed(id1, 0).unwrap();
+        let chunk = store.read_from_offset(id1, 6, 128).unwrap();
+        assert_eq!(chunk.data, b"world");
+        assert!(chunk.completed);
+        assert_eq!(store.get_meta(id1).unwrap().total_bytes, 11);
+    }
 
     #[test]
     fn wal_idempotency_dedup_and_disk_resume_after_reopen() {

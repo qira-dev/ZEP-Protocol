@@ -12,6 +12,7 @@ pub mod capability;
 pub mod keystore;
 pub mod noise;
 pub mod pinning;
+pub mod policy;
 
 use std::fmt;
 use zep_wire::ErrorCode;
@@ -29,6 +30,7 @@ pub use noise::{
     AEAD_TAG_LEN, DEFAULT_REKEY_FRAMES, DEFAULT_REKEY_SECS,
 };
 pub use pinning::{hash_schema, verify_schema_pin};
+pub use policy::{PolicyDecision, PolicyEngine, PolicyRequest, PolicyRule};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecError {

@@ -4,10 +4,10 @@ pub mod canon;
 pub mod compression;
 
 pub use canon::{
-    decode_tlv_extensions, encode_tlv_extensions, ApprovalReqPayload, ApprovalRespPayload,
-    CapIndexQuery, CodecKind, ContentPart, EventPayload, MediaType, ProgressPayload,
-    SubscribePayload, TlvExtension, TypedResultPayload, MAX_CAP_INDEX_PAGE, MAX_CONTENT_PARTS,
-    MAX_TLV_EXTENSIONS,
+    decode_tlv_extensions, encode_tlv_extensions, hello_caps, tlv_tags, validate_tlv_extensions,
+    ApprovalReqPayload, ApprovalRespPayload, CapIndexQuery, CipherSuite, CodecKind, ContentPart,
+    EventPayload, HelloCapabilitiesPayload, MediaType, ProgressPayload, SubscribePayload,
+    TlvExtension, TypedResultPayload, MAX_CAP_INDEX_PAGE, MAX_CONTENT_PARTS, MAX_TLV_EXTENSIONS,
 };
 pub use compression::{zstd_compress, zstd_decompress, MAX_DECOMPRESSED_BYTES};
 

@@ -1,4 +1,4 @@
-"""ZEP v4.0 Python SDK verification: Golden Binary Vectors + Native libzep FFI."""
+"""ZEP v5.0 Python SDK verification: Golden Binary Vectors + Native libzep FFI & Remote Client."""
 
 from __future__ import annotations
 

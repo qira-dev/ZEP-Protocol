@@ -1,4 +1,4 @@
-"""Pure-Python ZEP v4.0 wire header (CRC32C) and ZEP-Canon binary codecs."""
+"""Pure-Python ZEP v5.0 wire header (CRC32C) and ZEP-Canon binary codecs."""
 
 from __future__ import annotations
 

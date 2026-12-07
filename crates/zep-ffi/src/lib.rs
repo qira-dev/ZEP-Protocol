@@ -1,5 +1,5 @@
 //! C-ABI (`libzep`) FFI bindings enabling Python (`ctypes`), TypeScript/Node, Go (`cgo`),
-//! Swift, and C/C++ callers to invoke the native Rust ZEP v4 wire engine, hardware CRC32C,
+//! Swift, and C/C++ callers to invoke the native Rust ZEP v5.0 wire engine, hardware CRC32C,
 //! BLAKE3 schema pinning, and sandboxed `PcNativeWorker` directly via `ZEP-Canon` binary frames.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};

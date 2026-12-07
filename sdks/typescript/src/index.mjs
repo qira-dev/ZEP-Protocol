@@ -1,6 +1,6 @@
-// Official TypeScript / Node.js SDK for ZEP v4.0 (Zero-copy Execution Protocol)
+// Official TypeScript / Node.js SDK for ZEP v5.0 (Zero-copy Execution Protocol)
 // Pure zero-dependency ES Module implementing 32-byte ZEP headers (Castagnoli CRC32C),
-// deterministic ZEP-Canon codecs for all v4.0 payloads, and zepd discovery helpers.
+// deterministic ZEP-Canon codecs for all normative payloads, binary framing, and zepd discovery helpers.
 
 export const MAGIC = new Uint8Array([0x5a, 0x45, 0x50, 0x00]); // "ZEP\0"
 export const ZEP_VERSION = 0x01;

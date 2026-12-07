@@ -1,7 +1,7 @@
-# ZEP — Zero-copy Execution Protocol Specification (v4.0.0)
+# ZEP — Zero-copy Execution Protocol Specification (v5.0.0)
 
-**Status:** Release Standard (`v4.0.0`)  
-**Wire Version:** `0x01` (forward-compatible with v3.1.0; extends flags, opcodes `0x0F`–`0x13`, `ZEP-Canon` cross-language codec, multimodal `MediaType`, and `/.well-known/zep.json` discovery)  
+**Status:** Release Standard (`v5.0.0`)  
+**Wire Version:** `0x01` (forward-compatible wire framing; adds `ZPOP` Proof-of-Possession `AUTH`, `ZEP-APPROVAL-V2` session-bound Ed25519 approvals, `flags::TYPED_RESULT (0x80)`, `TlvExtension`, `NoiseIkStrikeRegister` 0-RTT anti-replay, and Ed25519-signed `/.well-known/zep.json` manifests)  
 **Transport Independence:** Normative over any ordered, message- or byte-stream transport (`zep+quic://`, `zep+wss://`, `zep+shm://`, or custom bindings).  
 **Golden Binary Test Vectors:** `spec/vectors/*.bin` (normative byte-for-byte fixtures verified by Rust, Python, TypeScript/Node.js, and C11).
 

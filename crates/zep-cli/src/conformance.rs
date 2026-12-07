@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Official 16-Point ZEP v4.0 Normative Conformance Runner (`zep conformance`).
+//! Official 16-Point ZEP v5.0 Normative Conformance Runner (`zep conformance` & `--target`).
 
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

@@ -50,7 +50,7 @@ typedef struct ZepWorkerHandle ZepWorkerHandle;
 /* Opaque handle for an authenticated remote ZEP client (zep+quic://, zep+wss://, zep+shm://). */
 typedef struct ZepClientHandle ZepClientHandle;
 
-/* Returns the ZEP C-ABI version (4 for ZEP v4.0). */
+/* Returns the ZEP C-ABI revision (4; binary-compatible across ZEP v4/v5). */
 uint32_t zep_abi_version(void);
 
 /* Generates a CSPRNG Ed25519 keypair into out_secret32[32] and out_public32[32]. Returns 0 on success. */

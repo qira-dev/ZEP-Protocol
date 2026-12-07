@@ -1,6 +1,6 @@
-# ZEP v4.0.0 Normative Conformance Checklist
+# ZEP v5.0.0 Normative Conformance Checklist
 
-Any client or server implementation (in Rust, Python, TypeScript/Node.js, Go, C, or C++) claiming **ZEP v4.0.0 conformance** MUST match all 13 normative binary test vectors in `spec/vectors/*.bin` byte-for-byte and pass all **16 normative protocol checks** (automated via `zep conformance`):
+Any client or server implementation (in Rust, Python, TypeScript/Node.js, Go, C, or C++) claiming **ZEP v5.0.0 conformance** MUST match all 13 normative binary test vectors in `spec/vectors/*.bin` byte-for-byte and pass all **16 normative protocol checks** (automated via `zep conformance`, plus live 8-point remote conformance via `zep conformance --target <url>`):
 
 1. **Wire Framing & Castagnoli CRC32C:** Encode/decode exact 32-byte little-endian headers matching `spec/vectors/header_exec.bin`, reject `header_bad_crc.bin` (`BadCrc(5)`), `InvalidMagic(1)`, and `PayloadTooLarge(6)` without panicking across 1M+ arbitrary byte inputs.
 2. **`ZEP-Canon` Cross-Language Codec & Multimodal `TypedResultPayload`:** Match all 11 `spec/vectors/*_canon.bin` golden fixtures byte-for-byte, support typed `MediaType` parts (UTF-8, JSON, PNG, JPEG, WEBP, PDF, WAV, Arrow IPC, Slabs), and reject trailing bytes with `DecodeError(12)`.

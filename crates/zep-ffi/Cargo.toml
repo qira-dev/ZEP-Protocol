@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "C-ABI shared library (libzep) exposing ZEP v4 wire framing, BLAKE3, and ZEP-Canon worker execution to Python/Node/Go/C++"
+description = "C-ABI shared library (libzep) exposing ZEP v5.0 wire framing, BLAKE3, local workers, and authenticated remote clients to Python/Node/Go/C++"
 
 [lib]
 name = "zep"

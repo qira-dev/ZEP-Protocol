@@ -1,6 +1,19 @@
-# ZEP — Engineering Roadmap & Benchmark Targets
+# ZEP — Engineering Roadmap & Completed Milestones (`v5.0.0`)
 
-This roadmap breaks **ZEP (Zero-copy Execution Protocol)** into **6 verifiable phases**. Each phase ends with passing automated tests and concrete, measurable exit criteria before moving to the next phase.
+This document tracks the architectural evolution of **ZEP (Zero-copy Execution Protocol)** from the original 6-phase foundation through standalone MCP/UTCP replacement (`v4.0.0`) and full adversarial audit hardening & remote client parity (**`v5.0.0`**, verified across Linux, macOS, and Windows CI).
+
+## Release Milestone Summary
+
+| Release | Scope | Verification Status |
+| :---: | :--- | :--- |
+| **`v2.1.0`** | Phases 1–6 foundation: 32B header + CRC32C, Linux `memfd` SHM, `Noise_IK`/`XX`, `zep-cap`, `FlowController`, `JobWal`, QUIC/WSS, MCP/UTCP bridge | Shipped |
+| **`v3.1.0`** | `rkyv`/`bytecheck` zero-copy codecs, `F_SEAL_WRITE` immutable slabs (`>1.6 GiB/s`), QUIC 0-RTT, full 13-tool sandboxed `PcNativeWorker`, head-to-head benchmark matrix | Shipped |
+| **`v4.0.0`** | Cross-language `ZEP-Canon` + 13 golden vectors, opcodes `0x0F`–`0x13`, multimodal `MediaType`, standalone `zepd` + `/.well-known/zep.json`, direct zero-MCP `zep-llm` drivers, `libzep` C-ABI, Python & TypeScript SDKs, 16-point `zep conformance` | Shipped |
+| **`v5.0.0`** | **Current Release:** `ed25519-dalek`/`x25519-dalek 3.0` (0 `cargo audit` advisories), mandatory `ZPOP` Proof-of-Possession, `ZEP-APPROVAL-V2` session-bound approvals, strict TLS 1.3 + `NoiseIkStrikeRegister`, atomic SHM soundness + Apple Silicon 16 KiB parity, fail-closed `zep-llm`, unified remote `ZepClient` (QUIC/WSS/SHM + HTTPS), remote `zep call`/`chat`/`conformance --target`, offline `attenuate-token`, Python `ZepRemoteClient`, and Linux C11 ASAN+UBSAN CI | **Shipped & 3/3 OS CI Verified** |
+
+---
+
+## Original 6-Phase Foundation (All Completed)
 
 ---
 

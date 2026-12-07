@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Unified Remote ZEP v4.0 Client (`ZepClient`) & Hardened HTTP/HTTPS Discovery Helpers.
+//! Unified Remote ZEP v5.0 Client (`ZepClient`) & Hardened HTTP/HTTPS Discovery Helpers.
 //!
 //! - [`fetch_well_known`] and [`exchange_token_http`] speak strict HTTP/1.1 over TCP or
 //!   **TLS 1.3** (`https://`, validated via Mozilla WebPKI roots or an explicit pinned DER cert),
@@ -481,7 +481,7 @@ pub fn parse_zep_uri(uri: &str) -> Result<ParsedZepUri, NetError> {
     }
 }
 
-/// High-level authenticated ZEP v4.0 client speaking `Noise_IK` E2EE + `ZPOP` PoP + `ZEP-Canon`
+/// High-level authenticated ZEP v5.0 client speaking `Noise_IK` E2EE + `ZPOP` PoP + `ZEP-Canon`
 /// uniformly over `zep+quic://`, `zep+wss://`, or Linux `zep+shm://`.
 pub struct ZepClient {
     transport: Box<dyn ZepTransport>,
@@ -1050,7 +1050,7 @@ mod tests {
 
         let root_auth = AuthorityKeypair::generate();
         let mut manifest = ZepDiscoveryManifest {
-            zep_version: "4.0.0".into(),
+            zep_version: "5.0.0".into(),
             wire_version: 1,
             codecs: vec!["zep-canon".into()],
             server_id: "https-test-zepd".into(),

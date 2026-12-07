@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "zep-bench"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "blake3",
  "libc",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "zep-bridge"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "regex",
  "rkyv",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "zep-cli"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "zep-core"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "blake3",
  "zep-sec",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "zep-daemon"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "blake3",
  "serde_json",
@@ -1520,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "zep-ffi"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "tokio",
  "zep-bridge",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "zep-llm"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "base64",
  "rustls",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "zep-net"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "futures-util",
  "quinn",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "zep-sec"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "zep-shm"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "zep-wire"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "blake3",
  "crc32c",

@@ -2,6 +2,30 @@
 
 All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in this file.
 
+## [5.0.0] — 2026-12-07
+
+### Security Hardening, Cryptographic Upgrades & Full Remote E2E Parity
+- **Cryptographic Upgrades (`zep-sec`):**
+  - Upgraded `ed25519-dalek` & `x25519-dalek` to `3.0` (`curve25519-dalek 5.1.0`), eliminating `RUSTSEC-2026-0620` (`cargo audit`: 0 vulnerabilities across 173 dependencies).
+  - Enforced strict Ed25519 verification (`verify_strict` + `!vk.is_weak()`) across all token, manifest, PoP, and approval verifiers.
+  - Added mandatory **`ZPOP` Proof-of-Possession** on `Opcode::Auth`, cryptographically binding `zep-cap` tokens to the active Noise `handshake_hash` against stolen bearer-token replay.
+  - Upgraded Human-in-the-Loop approvals to single-use session-bound **`ZEP-APPROVAL-V2`** binding `(server_id, handshake_hash, approval_id, cap_id, args_blake3, blake3(summary), approved, expires)`.
+  - Enforced strictly monotonic `(epoch, seq)` nonces on both TX and RX in `NoiseSession`, `Zeroizing` key temps, and atomic handshake rollback on error.
+  - Added cross-platform POSIX + Windows (`C:\...`, `\\?\C:\...`, NTFS ADS, reserved device name) canonical path enforcement.
+- **Wire, Memory Safety & Core Engine Hardening (`zep-wire`, `zep-shm`, `zep-core`, `zep-bridge`):**
+  - Added `flags::TYPED_RESULT (0x80)`, mutual exclusion of `SLAB` with `E2EE`/`COMPRESSED_ZSTD`, UTF-8 char-boundary truncation, remaining-byte bounds checks, constant-time `SlabDescriptor::verify`, and `TlvExtension`.
+  - Eliminated `RingMeta` aliasing UB via atomics, hardened `recv_fds`/`send_fds` (`MSG_CTRUNC`, `MSG_NOSIGNAL`), enforced `F_GET_SEALS` & power-of-2 bounds on `ShmRing::attach`, fixed wrap deadlock, split `ShmSender`/`ShmReceiver`, hardened POSIX SHM with CSPRNG names and `fstat` anti-SIGBUS validation (including Apple Silicon 16 KiB pages), and added CSPRNG portable rendezvous tokens.
+  - Hardened `JobWal` with `fsync` & collision-safe ID recovery, capped `$PREV` expansion, keyed DAG dedup by content hash + post-`$PREV` approval gating, and bounded `FlowController`, `PriorityScheduler` (with lower-priority shedding so `Control` never starves), and `SubscriptionBroker`.
+  - Scrubbed hardcoded filenames from `pc_guard` (OPSEC), hardened secret-dir & shell guards, made 5-job reservation atomic with per-owner isolation, added symlink-refusing atomic writes, and enforced bounded shell/PDF timeouts.
+- **Standalone Daemon & Strict TLS 1.3 Transport (`zep-net`, `zep-daemon`):**
+  - Enforced strict **TLS 1.3-only** across QUIC, WSS, and HTTPS discovery, added `NoiseIkStrikeRegister` 0-RTT anti-replay, non-HoL per-connection handshake tasks with timeouts, WAN/IPv6 client bind, split `ShmTransport` TX/RX locks, private `0700`/`0600` local discovery, and Ed25519-signed `ZepDiscoveryManifest`.
+  - Hardened `zepd`: removed hardcoded dev grant fallback, enforced loopback-only rate-limited `POST /zep/token` with root-prefix confinement, bounded HTTP parser, connection semaphore, Linux `0600`+`SO_PEERCRED` `zep+shm://` listener, full `zep-cap` enforcement across all opcodes, `spawn_blocking` worker isolation, wired `Heartbeat`/`WindowUpdate`/`Data`/`Cancel`/`Resume(WAL)`/disconnect cleanup, and added `--write-cert`.
+- **Unified Remote Client, CLI, LLM, FFI & Polyglot SDKs (`zep-net`, `zep-cli`, `zep-llm`, `zep-ffi`, Python, TS, C11):**
+  - Added unified `zep_net::ZepClient` (`zep+quic://`, `zep+wss://`, Linux `zep+shm://`) + TLS 1.3 HTTPS `fetch_well_known` / `exchange_token_http`.
+  - Wired remote `zep discover --url https://...`, `zep call --url ...`, `zep chat --url ...` (`ZepAgentLoop::with_remote_client`), offline `zep attenuate-token`, and live 8-point `zep conformance --target ...`.
+  - Hardened `zep-llm` with fail-closed approval gating, parallel tool-result batching for Anthropic & Gemini, OpenAI image follow-up messages, Anthropic MIME whitelist, recursive Gemini schema normalization, redacted `Debug`, IPv6/timeouts/size caps, Ollama inline args, and value-level `$PREV` substitution.
+  - Hardened `zep-ffi` with `Box<[u8]>` allocator-sound buffers and `catch_unwind`, exposed `ZepClientHandle` + `zep_generate_keypair` in `libzep`/`zep.h`, added Python `ZepRemoteClient` (verified live over QUIC & WSS), expanded Python/TS codecs & SSRF guards, protected `*.bin` in `.gitattributes`, and enabled C11 ASAN+UBSAN in Linux CI.
+
 ## [4.0.0] — 2026-12-06
 
 ### Added & Upgraded (Complete Standalone MCP & UTCP Replacement — Stages v4.1–v4.4)

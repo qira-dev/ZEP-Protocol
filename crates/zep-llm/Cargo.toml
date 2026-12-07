@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-MCP direct LLM provider drivers (Gemini, Anthropic, OpenAI/Ollama) and progressive disclosure agent loop for ZEP v4"
+description = "Zero-MCP direct LLM provider drivers (Gemini, Anthropic, OpenAI/Ollama) and progressive disclosure local/remote agent loop for ZEP v5.0"
 
 [dependencies]
 base64 = "0.22"

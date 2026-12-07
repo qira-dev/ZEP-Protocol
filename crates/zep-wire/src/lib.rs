@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 pub mod canon;
+pub mod compression;
 
 pub use canon::{
     decode_tlv_extensions, encode_tlv_extensions, ApprovalReqPayload, ApprovalRespPayload,
     CodecKind, ContentPart, EventPayload, MediaType, ProgressPayload, SubscribePayload,
     TlvExtension, TypedResultPayload, MAX_CONTENT_PARTS, MAX_TLV_EXTENSIONS,
 };
+pub use compression::{zstd_compress, zstd_decompress, MAX_DECOMPRESSED_BYTES};
 
 use std::fmt;
 

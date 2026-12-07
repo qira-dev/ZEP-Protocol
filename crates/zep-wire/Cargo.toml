@@ -7,3 +7,4 @@ edition.workspace = true
 blake3 = "1.5"
 crc32c = "0.6"
 rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck", "unaligned"] }
+zstd = { version = "0.13", default-features = false }

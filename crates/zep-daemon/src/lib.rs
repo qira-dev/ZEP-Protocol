@@ -76,6 +76,8 @@ pub struct DaemonConfig {
     pub approval_required_caps: Vec<u32>,
     /// Enables QUIC TLS 1.3 0-RTT early data (protected by `NoiseIkStrikeRegister`).
     pub enable_0rtt: bool,
+    /// Compresses large `RESULT` payloads with Zstd (`flags::COMPRESSED_ZSTD`).
+    pub enable_zstd: bool,
     /// Allows non-loopback peers to call `POST /zep/token` (default `false` — loopback only).
     pub allow_remote_token_exchange: bool,
     /// Optional Linux Unix domain socket path for native `zep+shm://` sealed memfd ring sessions.
@@ -97,6 +99,7 @@ impl std::fmt::Debug for DaemonConfig {
             .field("owner_approval_pubkey", &self.owner_approval_pubkey)
             .field("approval_required_caps", &self.approval_required_caps)
             .field("enable_0rtt", &self.enable_0rtt)
+            .field("enable_zstd", &self.enable_zstd)
             .field(
                 "allow_remote_token_exchange",
                 &self.allow_remote_token_exchange,
@@ -121,6 +124,7 @@ impl DaemonConfig {
             owner_approval_pubkey: None,
             approval_required_caps: Vec::new(),
             enable_0rtt: true,
+            enable_zstd: false,
             allow_remote_token_exchange: false,
             shm_socket_path: None,
             wal_dir: None,
@@ -177,6 +181,7 @@ struct DaemonState {
     owner_approval_pubkey: [u8; 32],
     approval_required_caps: Vec<u32>,
     allow_remote_token_exchange: bool,
+    enable_zstd: bool,
     manifest: ZepDiscoveryManifest,
     strike_register: NoiseIkStrikeRegister,
     token_fails: Mutex<TokenFailLimiter>,
@@ -317,6 +322,7 @@ impl RunningDaemon {
             owner_approval_pubkey,
             approval_required_caps: cfg.approval_required_caps,
             allow_remote_token_exchange: cfg.allow_remote_token_exchange,
+            enable_zstd: cfg.enable_zstd,
             manifest: manifest.clone(),
             strike_register: NoiseIkStrikeRegister::default(),
             token_fails: Mutex::new(TokenFailLimiter::new()),
@@ -985,17 +991,25 @@ async fn execute_worker_req_async(
         Ok(body) => {
             record_wal_completed(&state, wal_owner, req.idempotency_key, req.cap_id, &body);
             let res = ResultPayload { status: 0, body };
-            let bytes = if use_canon {
+            let mut bytes = if use_canon {
                 res.encode_canon()
             } else {
                 res.encode()
             };
-            let fl = flags::END_STREAM
+            let mut fl = flags::END_STREAM
                 | if use_canon {
                     flags::CODEC_CANON
                 } else {
                     flags::NONE
                 };
+            if state.enable_zstd && bytes.len() >= 512 {
+                if let Ok(compressed) = zep_wire::zstd_compress(&bytes, 3) {
+                    if compressed.len() < bytes.len() {
+                        bytes = compressed;
+                        fl |= flags::COMPRESSED_ZSTD;
+                    }
+                }
+            }
             (Opcode::Result, bytes, fl)
         }
         Err(msg) => (
@@ -1115,19 +1129,6 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
 
     while let Ok(frame) = transport.recv_frame().await {
         let hdr = frame.header;
-        if (hdr.flags & flags::COMPRESSED_ZSTD) != 0 {
-            if let Some(sess) = noise.as_mut() {
-                send_e2ee_error(
-                    &mut transport,
-                    sess,
-                    hdr.stream_id,
-                    ErrorCode::DecodeError,
-                    "COMPRESSED_ZSTD is not negotiated on this daemon",
-                )
-                .await;
-            }
-            break;
-        }
         let use_canon = (hdr.flags & flags::CODEC_CANON) != 0;
         let codec_flag = if use_canon {
             flags::CODEC_CANON
@@ -1162,6 +1163,28 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
             }
         } else {
             frame.payload
+        };
+
+        // Decrypt first, then inflate; the 16 MiB cap prevents a compressed zip-bomb.
+        let payload = if (hdr.flags & flags::COMPRESSED_ZSTD) != 0 {
+            match zep_wire::zstd_decompress(&payload) {
+                Ok(p) => p,
+                Err(code) => {
+                    if let Some(sess) = noise.as_mut() {
+                        send_e2ee_error(
+                            &mut transport,
+                            sess,
+                            hdr.stream_id,
+                            code,
+                            "Zstd payload invalid or exceeds the 16 MiB decompression cap",
+                        )
+                        .await;
+                    }
+                    break;
+                }
+            }
+        } else {
+            payload
         };
 
         if let Err(code) = fsm.on_frame_checked(hdr.opcode, hdr.seq, hdr.epoch) {

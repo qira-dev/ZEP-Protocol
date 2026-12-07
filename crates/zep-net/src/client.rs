@@ -676,7 +676,10 @@ impl ZepClient {
 
     async fn recv_e2ee(&mut self) -> Result<(ZepFrame, Vec<u8>), NetError> {
         let frame = self.transport.recv_frame().await?;
-        let pt = decrypt_or_plain(&mut self.noise, &frame)?;
+        let mut pt = decrypt_or_plain(&mut self.noise, &frame)?;
+        if (frame.header.flags & flags::COMPRESSED_ZSTD) != 0 {
+            pt = zep_wire::zstd_decompress(&pt).map_err(NetError::Wire)?;
+        }
         Ok((frame, pt))
     }
 

@@ -28,8 +28,7 @@ fn sync_dir(_dir: &Path) {}
 /// is flushed), every other platform uses `sync_all`.
 #[cfg(target_os = "macos")]
 fn sync_file_durable(f: &File) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    nix::fcntl::fcntl(f.as_raw_fd(), nix::fcntl::FcntlArg::F_FULLFSYNC)
+    nix::fcntl::fcntl(f, nix::fcntl::FcntlArg::F_FULLFSYNC)
         .map(|_| ())
         .map_err(io::Error::from)
 }

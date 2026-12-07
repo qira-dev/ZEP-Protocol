@@ -917,11 +917,16 @@ async fn zep_client_unified_e2e_over_quic_wss_shm_and_wal_resume() {
     let root = base.join("ws");
     let wal_dir = base.join("wal");
     fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("note.txt"), "unified-zep-client-ok").unwrap();
+    fs::write(
+        root.join("note.txt"),
+        format!("unified-zep-client-ok\n{}", "x".repeat(4096)),
+    )
+    .unwrap();
 
     let mut cfg = DaemonConfig::local_ephemeral(root.clone(), "client-e2e-grant");
     cfg.services_dir = None;
     cfg.wal_dir = Some(wal_dir);
+    cfg.enable_zstd = true;
     #[cfg(target_os = "linux")]
     {
         cfg.shm_socket_path = Some(base.join("zep_client.sock"));

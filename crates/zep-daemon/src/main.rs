@@ -19,6 +19,7 @@ async fn main() {
     let mut server_id = "pc-control".to_owned();
     let mut register_local = true;
     let mut enable_0rtt = false;
+    let mut enable_zstd = false;
     let mut allow_remote_token_exchange = false;
     let mut approval_required_caps: Vec<u32> = Vec::new();
     let mut owner_approval_pubkey: Option<[u8; 32]> = None;
@@ -92,6 +93,10 @@ async fn main() {
                 enable_0rtt = true;
                 i += 1;
             }
+            "--enable-zstd" => {
+                enable_zstd = true;
+                i += 1;
+            }
             "--allow-remote-token-exchange" => {
                 allow_remote_token_exchange = true;
                 i += 1;
@@ -129,6 +134,7 @@ async fn main() {
         owner_approval_pubkey,
         approval_required_caps,
         enable_0rtt,
+        enable_zstd,
         allow_remote_token_exchange,
         shm_socket_path,
         wal_dir,

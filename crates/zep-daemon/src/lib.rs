@@ -213,6 +213,7 @@ impl RunningDaemon {
         let noise_pub_hex = hex_encode(&noise_kp.public_bytes());
         let root_pub_hex = hex_encode(&root_auth.public_bytes());
 
+        #[allow(unused_mut)]
         let mut transports = vec![
             TransportEndpoint {
                 uri: format!("zep+quic://{quic_addr}"),
@@ -380,6 +381,7 @@ impl RunningDaemon {
         }
 
         // 4. Optional Linux `zep+shm://` Unix domain socket listener with SO_PEERCRED UID check
+        #[allow(unused_mut)]
         let mut active_shm_path = None;
         #[cfg(target_os = "linux")]
         if let Some(sock_path) = cfg.shm_socket_path {

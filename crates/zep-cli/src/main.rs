@@ -47,6 +47,7 @@ fn print_usage() {
                     [--root <dir>] [--url <http://...|https://...>] [--grant <secret>] [--cert <der>]\n\
                     [--transport <quic|wss|shm>] [--base-url <url>] [--progressive|--direct] [--auto-approve]\n\
            zep mcp-bridge [--root <dir>]\n\
+           zep wrap-mcp [--root <dir>]   (alias: expose the ZEP worker as an MCP stdio server)\n\
            zep mint-token [--caps 1,2,3] [--prefix /path] [--ttl 3600] [--subject-pubkey <hex>]\n\
                           [--no-delegatable] [--show-holder-secret]\n\
            zep attenuate-token --token <hex> --holder-key <64-hex> --next-subject <64-hex>\n\
@@ -1305,6 +1306,7 @@ async fn main() {
         "call" => cmd_call(&args[2..]).await,
         "chat" => cmd_chat(&args[2..]).await,
         "mcp-bridge" => cmd_mcp_bridge(&args[2..]),
+        "wrap-mcp" => cmd_mcp_bridge(&args[2..]),
         "mint-token" => cmd_mint_token(&args[2..]),
         "attenuate-token" => cmd_attenuate_token(&args[2..]),
         "import-manifest" => cmd_import_manifest(&args[2..]),

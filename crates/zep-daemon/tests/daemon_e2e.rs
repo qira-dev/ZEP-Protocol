@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use zep_bridge::{CAP_PC_LIST, CAP_PC_READ, CAP_PC_SHELL, CAP_PC_WRITE};
+use zep_bridge::{CAP_PC_GREP, CAP_PC_LIST, CAP_PC_READ, CAP_PC_SHELL, CAP_PC_WRITE};
 use zep_daemon::{DaemonConfig, RunningDaemon};
 use zep_net::{
     decode_hex_vec, discover_local_services, hex_encode, QuicClientEndpoint, TokenExchangeRequest,
@@ -100,7 +100,7 @@ async fn zepd_discovery_token_exchange_quic_0rtt_wss_pubsub_and_approval() {
         grant_type: "owner_grant".into(),
         credential: "super-grant-secret".into(),
         subject_pubkey_hex: hex_encode(&client_auth.public_bytes()),
-        requested_caps: vec![CAP_PC_LIST, CAP_PC_READ, CAP_PC_WRITE],
+        requested_caps: vec![CAP_PC_LIST, CAP_PC_READ, CAP_PC_WRITE, CAP_PC_GREP],
         requested_prefixes: vec![],
         ttl_secs: Some(600),
     })
@@ -643,6 +643,12 @@ async fn run_client_flow<T: ZepTransport>(
         .find(|e| e.cap_id == CAP_PC_LIST)
         .unwrap()
         .schema_blake3;
+    let grep_pin = idx
+        .entries
+        .iter()
+        .find(|e| e.cap_id == CAP_PC_GREP)
+        .unwrap()
+        .schema_blake3;
 
     // EXEC pc_read over ZEP-Canon (idempotency_key=1 persists to WAL)
     let exec_req = ExecRequest {
@@ -744,6 +750,12 @@ async fn run_client_flow<T: ZepTransport>(
                 schema_blake3: read_pin,
                 arg: b"hello.txt".to_vec(),
             },
+            // `$STEP[1]` expands to the first step's file content and becomes the grep pattern.
+            DagStep {
+                cap_id: zep_bridge::CAP_PC_GREP,
+                schema_blake3: grep_pin,
+                arg: b".|$STEP[1]".to_vec(),
+            },
         ],
     }
     .encode_canon();
@@ -764,6 +776,10 @@ async fn run_client_flow<T: ZepTransport>(
     let dag_res =
         ResultPayload::decode_canon(&sess.decrypt_frame(&r.header, &r.payload).unwrap()).unwrap();
     assert!(String::from_utf8_lossy(&dag_res.body).contains("hello-from-zepd-v4"));
+    assert!(
+        String::from_utf8_lossy(&dag_res.body).contains("hello.txt:1:hello-from-zepd-v4"),
+        "$STEP[1] must expand to the read step output and drive the grep"
+    );
 
     // Sensitive CAP_PC_WRITE triggers session-bound APPROVAL_REQ -> owner signs -> executes!
     let write_args = zep_bridge::PcWriteArgs {

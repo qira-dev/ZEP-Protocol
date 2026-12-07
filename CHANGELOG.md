@@ -16,6 +16,8 @@ All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in 
 - **Supply chain & advisories:** every GitHub Actions `uses:` is pinned to a full commit SHA; a RustSec `audit-check` job now gates CI; `serde_json` bumped to `1.0.157` to clear RUSTSEC-2026-0649/0650.
 - **CLI diagnostics:** added `zep doctor` (registry permissions/symlink checks, live-service and transport reachability probes) and `zep inspect` (local or remote capability index with schema pins).
 - **Zstd payload compression (`flags::COMPRESSED_ZSTD`):** `zepd --enable-zstd` compresses large `RESULT` payloads before AEAD; receivers decrypt first and inflate under a hard 16 MiB cap (`MAX_DECOMPRESSED_BYTES`) that rejects zip bombs with `PayloadTooLarge`. Supported end-to-end by `ZepClient` and covered by roundtrip/bomb unit tests plus a live QUIC/WSS/SHM e2e.
+- **`EXEC_DAG` `$STEP[i]`:** DAG steps may reference the output of any earlier step in the same execution (`$STEP[0]`…), alongside `$PREV`; expansion is bounded by `MAX_FRAME_PAYLOAD`, and unknown/malformed indices fail with `DecodeError`. Covered by daemon unit tests and a live three-step DAG e2e.
+- **MCP wrapping:** `zep wrap-mcp` is an alias for the existing stdio MCP server bridge (`zep mcp-bridge`).
 
 ## [5.0.0] — 2026-12-07
 

@@ -60,6 +60,7 @@ const TOKEN_MAX_FAILS_PER_WINDOW: usize = 20;
 const EXEC_CACHE_MAX_ENTRIES: usize = 64;
 const EXEC_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const PREV_TOKEN: &[u8] = b"$PREV";
+const STEP_PREFIX: &[u8] = b"$STEP[";
 
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -858,6 +859,7 @@ enum PendingApproval {
         step_idx: usize,
         resolved_arg: Vec<u8>,
         combined: Vec<u8>,
+        outputs: Vec<Vec<u8>>,
         use_canon: bool,
         stream_id: u32,
     },
@@ -901,36 +903,65 @@ fn authorize_cap_and_constraints(
     Ok(())
 }
 
-fn substitute_prev_bounded(arg: &[u8], prev: &[u8]) -> Result<Vec<u8>, (ErrorCode, String)> {
+fn append_expanded(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    label: &str,
+    max_bytes: usize,
+) -> Result<(), (ErrorCode, String)> {
+    let next = out
+        .len()
+        .checked_add(bytes.len())
+        .ok_or((ErrorCode::PayloadTooLarge, format!("{label} overflow")))?;
+    if next > max_bytes {
+        return Err((
+            ErrorCode::PayloadTooLarge,
+            format!("{label} expansion exceeded max payload"),
+        ));
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Expands `$PREV` (previous step output) and `$STEP[i]` (output of step `i` in this DAG) with a
+/// hard `MAX_FRAME_PAYLOAD` bound. Unknown/future step indices are rejected, never silently
+/// substituted.
+fn substitute_refs_bounded(
+    arg: &[u8],
+    prev: &[u8],
+    outputs: &[Vec<u8>],
+) -> Result<Vec<u8>, (ErrorCode, String)> {
     let max_bytes = MAX_FRAME_PAYLOAD as usize;
-    if arg == PREV_TOKEN {
-        if prev.len() > max_bytes {
-            return Err((
-                ErrorCode::PayloadTooLarge,
-                "$PREV expansion exceeded max payload".into(),
-            ));
-        }
-        return Ok(prev.to_vec());
-    }
-    if arg.len() < PREV_TOKEN.len() {
-        return Ok(arg.to_vec());
-    }
     let mut out = Vec::with_capacity(arg.len().min(max_bytes));
     let mut i = 0;
     while i < arg.len() {
-        if i + PREV_TOKEN.len() <= arg.len() && &arg[i..i + PREV_TOKEN.len()] == PREV_TOKEN {
-            let next_len = out
-                .len()
-                .checked_add(prev.len())
-                .ok_or((ErrorCode::PayloadTooLarge, "$PREV overflow".into()))?;
-            if next_len > max_bytes {
-                return Err((
-                    ErrorCode::PayloadTooLarge,
-                    "$PREV expansion exceeded max payload".into(),
-                ));
-            }
-            out.extend_from_slice(prev);
+        let rest = &arg[i..];
+        if rest.starts_with(PREV_TOKEN) {
+            append_expanded(&mut out, prev, "$PREV", max_bytes)?;
             i += PREV_TOKEN.len();
+        } else if rest.starts_with(STEP_PREFIX) {
+            let after = &rest[STEP_PREFIX.len()..];
+            let Some(close) = after.iter().position(|&b| b == b']') else {
+                return Err((ErrorCode::DecodeError, "unterminated $STEP[ index".into()));
+            };
+            let digits = &after[..close];
+            if digits.is_empty() || digits.len() > 4 || !digits.iter().all(|b| b.is_ascii_digit()) {
+                return Err((ErrorCode::DecodeError, "invalid $STEP[ index".into()));
+            }
+            let Ok(idx_str) = std::str::from_utf8(digits) else {
+                return Err((ErrorCode::DecodeError, "invalid $STEP[ index".into()));
+            };
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                return Err((ErrorCode::DecodeError, "invalid $STEP[ index".into()));
+            };
+            let Some(step_out) = outputs.get(idx) else {
+                return Err((
+                    ErrorCode::DecodeError,
+                    format!("$STEP[{idx}] refers to an unexecuted step"),
+                ));
+            };
+            append_expanded(&mut out, step_out, "$STEP", max_bytes)?;
+            i += STEP_PREFIX.len() + close + 1;
         } else {
             if out.len() >= max_bytes {
                 return Err((
@@ -1037,6 +1068,7 @@ async fn advance_dag_execution(
     initial_approved_arg: Option<Vec<u8>>,
     mut combined: Vec<u8>,
     mut prev_out: Vec<u8>,
+    mut outputs: Vec<Vec<u8>>,
     use_canon: bool,
     stream_id: u32,
 ) -> Result<Result<ResultPayload, PendingApproval>, (ErrorCode, String)> {
@@ -1047,10 +1079,10 @@ async fn advance_dag_execution(
             if let Some(ref approved) = initial_approved_arg {
                 approved.clone()
             } else {
-                substitute_prev_bounded(&step.arg, &prev_out)?
+                substitute_refs_bounded(&step.arg, &prev_out, &outputs)?
             }
         } else {
-            substitute_prev_bounded(&step.arg, &prev_out)?
+            substitute_refs_bounded(&step.arg, &prev_out, &outputs)?
         };
 
         // Re-verify schema pin and full token scope on the post-$PREV-expanded argument!
@@ -1076,6 +1108,7 @@ async fn advance_dag_execution(
                 step_idx: idx,
                 resolved_arg,
                 combined,
+                outputs,
                 use_canon,
                 stream_id,
             }));
@@ -1105,6 +1138,7 @@ async fn advance_dag_execution(
         combined.extend_from_slice(&out_len_u32.to_le_bytes());
         combined.extend_from_slice(&out);
         prev_out = out;
+        outputs.push(prev_out.clone());
     }
 
     Ok(Ok(ResultPayload {
@@ -1904,6 +1938,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                 step_idx,
                                 resolved_arg,
                                 combined,
+                                outputs,
                                 use_canon: orig_canon,
                                 ..
                             } => {
@@ -1917,6 +1952,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                     Some(resolved_arg),
                                     combined,
                                     Vec::new(),
+                                    outputs,
                                     orig_canon,
                                     orig_stream,
                                 )
@@ -2065,6 +2101,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     None,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     use_canon,
                     hdr.stream_id,
                 )
@@ -2158,5 +2195,45 @@ pub fn make_dag_step(cap_id: u32, schema_blake3: [u8; 32], arg: Vec<u8>) -> DagS
         cap_id,
         schema_blake3,
         arg,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_and_prev_references_expand_with_bounds() {
+        let outputs = vec![b"alpha".to_vec(), b"beta".to_vec()];
+        assert_eq!(
+            substitute_refs_bounded(b"[0]$STEP[1]!", b"prev", &outputs).unwrap(),
+            b"[0]beta!"
+        );
+        assert_eq!(
+            substitute_refs_bounded(b"A$PREV", b"P", &outputs).unwrap(),
+            b"AP"
+        );
+
+        // Unknown / malformed step references are rejected, never silently substituted.
+        for bad in [
+            &b"$STEP[2]"[..],
+            &b"$STEP[x]"[..],
+            &b"$STEP["[..],
+            &b"$STEP[999999]"[..],
+        ] {
+            assert_eq!(
+                substitute_refs_bounded(bad, b"", &outputs).unwrap_err().0,
+                ErrorCode::DecodeError,
+                "input {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Expansion is hard-capped at MAX_FRAME_PAYLOAD.
+        let huge = vec![0u8; MAX_FRAME_PAYLOAD as usize + 1];
+        assert_eq!(
+            substitute_refs_bounded(b"$PREV", &huge, &[]).unwrap_err().0,
+            ErrorCode::PayloadTooLarge
+        );
     }
 }

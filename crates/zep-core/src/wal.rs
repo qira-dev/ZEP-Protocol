@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use zep_wire::ErrorCode;
 
 const WAL_MAGIC: [u8; 4] = *b"ZWAL";
 const WAL_HEADER_LEN: u64 = 32; // magic(4) + cap_id(4) + idempotency_key(16) + status(4) + completed(4)
 pub const MAX_WAL_JOBS: usize = 4096;
 pub const MAX_WAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Completed job WALs older than this are garbage-collected on open / explicit `gc()`.
+pub const WAL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) {
@@ -20,6 +23,21 @@ fn sync_dir(dir: &Path) {
 
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) {}
+
+/// Durable file sync: macOS uses `F_FULLFSYNC` (the only call that guarantees the drive cache
+/// is flushed), every other platform uses `sync_all`.
+#[cfg(target_os = "macos")]
+fn sync_file_durable(f: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    nix::fcntl::fcntl(f.as_raw_fd(), nix::fcntl::FcntlArg::F_FULLFSYNC)
+        .map(|_| ())
+        .map_err(io::Error::from)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_file_durable(f: &File) -> io::Result<()> {
+    f.sync_all()
+}
 
 #[derive(Debug, Clone)]
 pub struct JobMeta {
@@ -113,12 +131,57 @@ impl JobWal {
             );
         }
 
-        Ok(Self {
+        let mut wal = Self {
             dir,
             next_job_id: max_id.saturating_add(1),
             jobs,
             idempotency_index,
-        })
+        };
+        let _ = wal.gc();
+        Ok(wal)
+    }
+
+    /// Garbage-collects completed WAL files older than [`WAL_RETENTION`], then evicts the oldest
+    /// completed jobs until at most [`MAX_WAL_JOBS`] remain. Returns the number of files removed.
+    /// Active (incomplete) jobs are never removed.
+    pub fn gc(&mut self) -> usize {
+        let now = SystemTime::now();
+        let age_of = |job_id: u64| -> Option<Duration> {
+            fs::metadata(self.job_path(job_id))
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+        };
+
+        let mut doomed: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(_, meta)| meta.completed)
+            .filter(|(id, _)| age_of(**id).is_some_and(|age| age >= WAL_RETENTION))
+            .map(|(id, _)| *id)
+            .collect();
+
+        if self.jobs.len() > MAX_WAL_JOBS {
+            let mut completed: Vec<(u64, Duration)> = self
+                .jobs
+                .iter()
+                .filter(|(_, meta)| meta.completed)
+                .filter_map(|(id, _)| age_of(*id).map(|age| (*id, age)))
+                .collect();
+            completed.sort_by_key(|(_, age)| std::cmp::Reverse(*age));
+            let over = self.jobs.len() - MAX_WAL_JOBS;
+            doomed.extend(completed.into_iter().take(over).map(|(id, _)| id));
+        }
+
+        let mut removed = 0usize;
+        for id in doomed {
+            if fs::remove_file(self.job_path(id)).is_ok() {
+                self.jobs.remove(&id);
+                self.idempotency_index.retain(|_, mapped| *mapped != id);
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn job_path(&self, job_id: u64) -> PathBuf {
@@ -155,7 +218,7 @@ impl JobWal {
             .write(true)
             .open(self.job_path(job_id))?;
         f.write_all(&hdr)?;
-        f.sync_all()?;
+        sync_file_durable(&f)?;
         sync_dir(&self.dir);
 
         self.next_job_id = job_id.saturating_add(1);
@@ -189,7 +252,7 @@ impl JobWal {
             .open(self.dir.join(format!("job_{job_id}.wal")))
             .map_err(|_| ErrorCode::ExecFailed)?;
         f.write_all(chunk).map_err(|_| ErrorCode::ExecFailed)?;
-        f.sync_data().map_err(|_| ErrorCode::ExecFailed)?;
+        sync_file_durable(&f).map_err(|_| ErrorCode::ExecFailed)?;
         meta.total_bytes = new_total;
         Ok(meta.total_bytes)
     }
@@ -207,7 +270,7 @@ impl JobWal {
             .map_err(|_| ErrorCode::ExecFailed)?;
         f.write_all(&1u32.to_le_bytes())
             .map_err(|_| ErrorCode::ExecFailed)?;
-        f.sync_all().map_err(|_| ErrorCode::ExecFailed)?;
+        sync_file_durable(&f).map_err(|_| ErrorCode::ExecFailed)?;
         meta.completed = true;
         meta.exit_status = exit_status;
         Ok(())
@@ -303,6 +366,45 @@ mod tests {
         let (job_id, dup) = wal.create_or_dedup(0x1234, 1).unwrap();
         assert!(!dup);
         assert_eq!(job_id, 2, "must advance past corrupt job_1.wal");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wal_gc_removes_only_old_completed_jobs() {
+        let tmp = std::env::temp_dir().join(format!("zep_wal_gc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut wal = JobWal::open(&tmp).unwrap();
+        let (done, _) = wal.create_or_dedup(0xA1, 1).unwrap();
+        wal.append_output(done, b"payload").unwrap();
+        wal.mark_completed(done, 0).unwrap();
+        let (active, _) = wal.create_or_dedup(0xB2, 1).unwrap();
+
+        // Backdate both WALs beyond the retention window; only the completed one may go.
+        let old = SystemTime::now()
+            .checked_sub(WAL_RETENTION + Duration::from_secs(60))
+            .unwrap();
+        for id in [done, active] {
+            File::options()
+                .write(true)
+                .open(wal.job_path(id))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        assert_eq!(wal.gc(), 1);
+        assert!(
+            !wal.job_path(done).exists(),
+            "old completed WAL must be GC'd"
+        );
+        assert!(
+            wal.job_path(active).exists(),
+            "active WAL must never be GC'd"
+        );
+        assert_eq!(wal.jobs.len(), 1);
+        assert!(!wal.idempotency_index.contains_key(&0xA1));
 
         let _ = fs::remove_dir_all(&tmp);
     }

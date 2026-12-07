@@ -2088,14 +2088,20 @@ fn run_phase4_resilience_suite() -> Result<(), Box<dyn std::error::Error>> {
         byte_offset: received_part1.len() as u64,
     }
     .encode();
-    let seq = ch2.send_frame(
+    let _seq = ch2.send_frame(
         Opcode::Resume,
         flags::END_STREAM,
         Lane::Control,
         1,
         &resume_req,
     )?;
-    assert_eq!(fsm.on_frame(Opcode::Resume, seq), Ok(SessionState::Ready));
+    // Crash recovery policy: the new epoch must re-AUTH before RESUME is accepted.
+    assert_eq!(fsm.on_frame(Opcode::Auth, 1), Ok(SessionState::Ready));
+    assert_eq!(
+        fsm.on_frame(Opcode::Resume, 2),
+        Ok(SessionState::Ready),
+        "RESUME after re-auth must be accepted"
+    );
 
     let rh = ch2.recv_frame_into(&mut buf).unwrap();
     assert_eq!(rh.opcode, Opcode::Result);

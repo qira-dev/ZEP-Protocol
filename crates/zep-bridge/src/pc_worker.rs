@@ -7,7 +7,7 @@ use crate::pc_args::{
 };
 use crate::pc_guard::{check_command, is_persistence_path, looks_secret, truncate_utf8};
 use crate::pc_jobs::{kill_process_group, spawn_shell_child, JobManager};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -683,7 +683,11 @@ impl PcNativeWorker {
         if pattern.len() > 500 {
             return Err("pattern too long".to_owned());
         }
-        let re = Regex::new(&pattern).map_err(|e| format!("bad pattern: {e}"))?;
+        let re = RegexBuilder::new(&pattern)
+            .size_limit(10 * 1024 * 1024)
+            .dfa_size_limit(10 * 1024 * 1024)
+            .build()
+            .map_err(|e| format!("bad pattern: {e}"))?;
         let glob_re = if glob_pat.trim().is_empty() {
             None
         } else {
@@ -697,10 +701,21 @@ impl PcNativeWorker {
         };
 
         let mut matches = Vec::new();
-        self.walk_grep(&dir, &dir, &re, glob_re.as_ref(), &mut matches, 0);
+        // Cap total scanned bytes so a match-free tree cannot cause unbounded I/O.
+        let mut budget: u64 = 64 * 1024 * 1024;
+        self.walk_grep(
+            &dir,
+            &dir,
+            &re,
+            glob_re.as_ref(),
+            &mut matches,
+            0,
+            &mut budget,
+        );
         Ok(matches.join("\n").into_bytes())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_grep(
         &self,
         base: &Path,
@@ -709,8 +724,9 @@ impl PcNativeWorker {
         glob_re: Option<&Regex>,
         out: &mut Vec<String>,
         depth: usize,
+        budget: &mut u64,
     ) {
-        if depth > 12 || out.len() >= 100 {
+        if depth > 12 || out.len() >= 100 || *budget == 0 {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else {
@@ -742,8 +758,12 @@ impl PcNativeWorker {
                 if SKIP_DIRS.contains(&name.as_str()) {
                     continue;
                 }
-                self.walk_grep(base, &p, re, glob_re, out, depth + 1);
+                self.walk_grep(base, &p, re, glob_re, out, depth + 1, budget);
             } else if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
+                if meta.len() > *budget {
+                    continue;
+                }
+                *budget = budget.saturating_sub(meta.len());
                 let rel_base = p
                     .strip_prefix(base)
                     .unwrap_or(p.as_path())

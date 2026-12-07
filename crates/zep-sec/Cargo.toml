@@ -14,3 +14,6 @@ getrandom = "0.4"
 x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
 zep-wire = { path = "../zep-wire" }
 zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1"

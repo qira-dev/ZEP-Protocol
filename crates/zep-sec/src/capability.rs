@@ -628,6 +628,16 @@ fn is_windows_reserved_component(seg: &str) -> bool {
 /// canonical slash-separated form, rejecting NUL bytes, relative paths, `..` traversal,
 /// backslash smuggling on POSIX paths, NTFS ADS (`:`), and Windows reserved device names.
 fn normalize_safe_path(raw: &str) -> Option<String> {
+    // macOS APFS stores names decomposed (NFD); normalize user-supplied paths to NFC so a
+    // path cannot dodge a `path_prefixes` check via a canonically-equivalent spelling.
+    #[cfg(target_os = "macos")]
+    let nfc_raw: String = {
+        use unicode_normalization::UnicodeNormalization;
+        raw.nfc().collect()
+    };
+    #[cfg(target_os = "macos")]
+    let raw: &str = &nfc_raw;
+
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }

@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::fs;
+use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zep_daemon::{DaemonConfig, RunningDaemon};
 use zep_net::{decode_hex32, default_services_dir, hex_encode};
 use zep_sec::random_bytes;
@@ -102,6 +104,20 @@ async fn main() {
         }
     }
 
+    // When no grant was supplied, persist the generated CSPRNG secret to a private 0600 file so
+    // a local client can complete `POST /zep/token` without the secret ever hitting stdout.
+    let grant_file_path = if generated_ephemeral {
+        match write_owner_grant_file(&server_id, &grant) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("zepd failed to persist the ephemeral owner grant: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let cfg = DaemonConfig {
         server_id,
         root_dir,
@@ -150,18 +166,87 @@ async fn main() {
     if let Some(ref cert_path) = write_cert_path {
         println!("  TLS Cert  : {}", cert_path.display());
     }
-    if generated_ephemeral {
+    if let Some(ref grant_path) = grant_file_path {
         eprintln!(
-            "  Notice    : ZEP_OWNER_GRANT was unset; generated an ephemeral CSPRNG grant secret for this process."
+            "  Notice    : ZEP_OWNER_GRANT was unset; generated a CSPRNG grant secret (mode 0600)."
         );
+        eprintln!("  Grant file : {}", grant_path.display());
     }
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     wait_for_shutdown_signal().await;
     daemon.shutdown().await;
     if let Some(ref cert_path) = write_cert_path {
-        let _ = std::fs::remove_file(cert_path);
+        let _ = fs::remove_file(cert_path);
     }
+    if let Some(ref grant_path) = grant_file_path {
+        let _ = fs::remove_file(grant_path);
+    }
+}
+
+/// Private runtime directory for the ephemeral owner grant (`$XDG_RUNTIME_DIR/zep` on Unix,
+/// `%LOCALAPPDATA%\zep` on Windows, a user-scoped temp dir otherwise).
+fn owner_grant_dir() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("zep");
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return PathBuf::from(local).join("zep");
+        }
+    }
+    let user = env::var("USER")
+        .or_else(|_| env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_owned());
+    env::temp_dir().join(format!("zep-{user}"))
+}
+
+fn owner_grant_file_name(server_id: &str) -> String {
+    let safe_id: String = server_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("owner_grant_{safe_id}")
+}
+
+fn write_owner_grant_file(server_id: &str, grant: &str) -> std::io::Result<PathBuf> {
+    write_owner_grant_file_in(&owner_grant_dir(), server_id, grant)
+}
+
+fn write_owner_grant_file_in(dir: &Path, server_id: &str, grant: &str) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let path = dir.join(owner_grant_file_name(server_id));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(grant.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(path)
 }
 
 async fn wait_for_shutdown_signal() {
@@ -177,4 +262,43 @@ async fn wait_for_shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn owner_grant_file_is_private_and_path_sanitized() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("zep-grant-test-{}-{stamp}", std::process::id()));
+
+        let path = write_owner_grant_file_in(&dir, "../pc/control", "c0ffee").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "c0ffee");
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            "owner_grant____pc_control"
+        );
+        assert!(!path.file_name().unwrap().to_string_lossy().contains(".."));
+        assert!(!path.file_name().unwrap().to_string_lossy().contains('/'));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                file_mode, 0o600,
+                "grant file must not be group/world readable"
+            );
+            assert_eq!(dir_mode, 0o700, "grant dir must be owner-only");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

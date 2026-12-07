@@ -15,13 +15,19 @@
 //! post-`$PREV`-expansion approval gates, `FlowController` (`WINDOW_UPDATE`), `JobWal` (`RESUME`),
 //! `HEARTBEAT`, `CANCEL`, `SUBSCRIBE`/`EVENT`, and session-bound cryptographic approvals.
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -48,7 +54,6 @@ const MAX_CONCURRENT_CONNS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_MAX_HEADER_BYTES: usize = 16 * 1024;
-const HTTP_MAX_LINE_BYTES: usize = 4 * 1024;
 const HTTP_MAX_BODY_BYTES: usize = 64 * 1024;
 const TOKEN_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const TOKEN_MAX_FAILS_PER_WINDOW: usize = 20;
@@ -56,7 +61,7 @@ const EXEC_CACHE_MAX_ENTRIES: usize = 64;
 const EXEC_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const PREV_TOKEN: &[u8] = b"$PREV";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub server_id: String,
     pub root_dir: PathBuf,
@@ -77,6 +82,29 @@ pub struct DaemonConfig {
     pub shm_socket_path: Option<PathBuf>,
     /// Optional directory for disk-backed `JobWal` supporting `Opcode::Resume(job_id, byte_offset)`.
     pub wal_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("server_id", &self.server_id)
+            .field("root_dir", &self.root_dir)
+            .field("quic_addr", &self.quic_addr)
+            .field("wss_addr", &self.wss_addr)
+            .field("http_addr", &self.http_addr)
+            .field("services_dir", &self.services_dir)
+            .field("owner_grant_secret", &"<redacted>")
+            .field("owner_approval_pubkey", &self.owner_approval_pubkey)
+            .field("approval_required_caps", &self.approval_required_caps)
+            .field("enable_0rtt", &self.enable_0rtt)
+            .field(
+                "allow_remote_token_exchange",
+                &self.allow_remote_token_exchange,
+            )
+            .field("shm_socket_path", &self.shm_socket_path)
+            .field("wal_dir", &self.wal_dir)
+            .finish()
+    }
 }
 
 impl DaemonConfig {
@@ -176,6 +204,14 @@ impl RunningDaemon {
             return Err(NetError::Transport(
                 "owner_grant_secret must not be empty".into(),
             ));
+        }
+        if !cfg.http_addr.ip().is_loopback() && !cfg.allow_remote_token_exchange {
+            return Err(NetError::Transport(format!(
+                "refusing to bind the HTTP control plane to non-loopback {} without \
+                 --allow-remote-token-exchange; terminate TLS at a trusted reverse proxy \
+                 (Cloudflare/Nginx/Envoy) before exposing it",
+                cfg.http_addr
+            )));
         }
 
         let cert = generate_self_signed_localhost()?;
@@ -509,161 +545,65 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-enum HttpParseErr {
-    Timeout,
-    BadRequest(&'static str),
-    HeadersTooLarge,
-    PayloadTooLarge,
-    Closed,
+fn status_code(status_line: &str) -> StatusCode {
+    match status_line.split_whitespace().next().unwrap_or("500") {
+        "200" => StatusCode::OK,
+        "400" => StatusCode::BAD_REQUEST,
+        "403" => StatusCode::FORBIDDEN,
+        "404" => StatusCode::NOT_FOUND,
+        "413" => StatusCode::PAYLOAD_TOO_LARGE,
+        "429" => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
-    status: &str,
-    resp_body: &str,
-) -> Result<(), NetError> {
-    let http_resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-        resp_body.len()
-    );
-    stream.write_all(http_resp.as_bytes()).await?;
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
-}
-
-async fn read_http_request_bounded(
-    stream: &mut TcpStream,
-) -> Result<(String, String, Vec<u8>), HttpParseErr> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() >= HTTP_MAX_HEADER_BYTES {
-            return Err(HttpParseErr::HeadersTooLarge);
-        }
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|_| HttpParseErr::Closed)?;
-        if n == 0 {
-            return Err(HttpParseErr::Closed);
-        }
-        let room = HTTP_MAX_HEADER_BYTES - buf.len();
-        buf.extend_from_slice(&tmp[..n.min(room)]);
-        if n > room {
-            return Err(HttpParseErr::HeadersTooLarge);
-        }
-    };
-
-    let header_bytes = &buf[..header_end];
-    let header_str = std::str::from_utf8(header_bytes)
-        .map_err(|_| HttpParseErr::BadRequest("non-utf8 headers"))?;
-    let mut lines = header_str.split("\r\n");
-    let req_line = lines
-        .next()
-        .ok_or(HttpParseErr::BadRequest("empty request"))?;
-    if req_line.len() > HTTP_MAX_LINE_BYTES {
-        return Err(HttpParseErr::HeadersTooLarge);
-    }
-
-    let mut content_len: Option<usize> = None;
-    for line in lines {
-        if line.len() > HTTP_MAX_LINE_BYTES {
-            return Err(HttpParseErr::HeadersTooLarge);
-        }
-        let Some((k, v)) = line.split_once(':') else {
-            return Err(HttpParseErr::BadRequest("malformed header"));
-        };
-        let key = k.trim();
-        let val = v.trim();
-        if key.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(HttpParseErr::BadRequest("transfer-encoding not supported"));
-        }
-        if key.eq_ignore_ascii_case("content-length") {
-            if content_len.is_some() {
-                return Err(HttpParseErr::BadRequest("duplicate content-length"));
-            }
-            let parsed: usize = val
-                .parse()
-                .map_err(|_| HttpParseErr::BadRequest("invalid content-length"))?;
-            if parsed > HTTP_MAX_BODY_BYTES {
-                return Err(HttpParseErr::PayloadTooLarge);
-            }
-            content_len = Some(parsed);
-        }
-    }
-
-    let cl = content_len.unwrap_or(0);
-    let already_read = &buf[header_end + 4..];
-    if already_read.len() > cl {
-        return Err(HttpParseErr::BadRequest("body exceeds content-length"));
-    }
-    let mut body = Vec::with_capacity(cl);
-    body.extend_from_slice(already_read);
-    if body.len() < cl {
-        let old_len = body.len();
-        body.resize(cl, 0);
-        stream
-            .read_exact(&mut body[old_len..])
-            .await
-            .map_err(|_| HttpParseErr::Closed)?;
-    }
-
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let path = parts.next().unwrap_or("").to_owned();
-    Ok((method, path, body))
+fn json_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .header(hyper::header::CONNECTION, "close")
+        .body(Full::new(body.into()))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"{}"))))
 }
 
 async fn handle_http_conn(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer_addr: SocketAddr,
     state: Arc<DaemonState>,
 ) -> Result<(), NetError> {
-    let parsed =
-        match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request_bounded(&mut stream)).await
-        {
-            Ok(res) => res,
-            Err(_) => Err(HttpParseErr::Timeout),
-        };
+    let io = TokioIo::new(stream);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&state);
+        async move { Ok::<_, Infallible>(handle_http_request(req, peer_addr, st).await) }
+    });
+    let conn = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_READ_TIMEOUT)
+        .max_buf_size(HTTP_MAX_HEADER_BYTES)
+        .keep_alive(false)
+        .serve_connection(io, svc);
+    // Hyper closes the connection itself; per-connection failures are not daemon-fatal.
+    let _ = conn.await;
+    Ok(())
+}
 
-    let (method, path, body) = match parsed {
-        Ok(v) => v,
-        Err(HttpParseErr::Closed) => return Ok(()),
-        Err(HttpParseErr::Timeout) => {
-            return write_http_response(
-                &mut stream,
-                "408 Request Timeout",
-                r#"{"error":"request_timeout"}"#,
-            )
-            .await;
-        }
-        Err(HttpParseErr::HeadersTooLarge) => {
-            return write_http_response(
-                &mut stream,
-                "431 Request Header Fields Too Large",
-                r#"{"error":"headers_too_large"}"#,
-            )
-            .await;
-        }
-        Err(HttpParseErr::PayloadTooLarge) => {
-            return write_http_response(
-                &mut stream,
-                "413 Payload Too Large",
+async fn handle_http_request(
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+    state: Arc<DaemonState>,
+) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let body = match Limited::new(req.into_body(), HTTP_MAX_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes().to_vec(),
+        Err(_) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
                 r#"{"error":"payload_too_large"}"#,
             )
-            .await;
-        }
-        Err(HttpParseErr::BadRequest(msg)) => {
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                &format!(r#"{{"error":"{msg}"}}"#),
-            )
-            .await;
         }
     };
 
@@ -802,7 +742,7 @@ async fn handle_http_conn(
         _ => ("404 Not Found", r#"{"error":"not_found"}"#.to_owned()),
     };
 
-    write_http_response(&mut stream, status, &resp_body).await
+    json_response(status_code(status), resp_body)
 }
 
 async fn send_e2ee<T: ZepTransport>(

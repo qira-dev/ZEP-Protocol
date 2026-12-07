@@ -321,8 +321,9 @@ where
     rkyv::deserialize::<T, RkError>(archived).map_err(|_| ErrorCode::DecodeError)
 }
 
-/// Upper bound on entries in a `CAP_INDEX` payload (aligned with SPEC.md and polyglot SDKs).
-pub const MAX_CAP_INDEX_ENTRIES: usize = 65_536;
+/// Upper bound on entries in a `CAP_INDEX` payload (locked by `q01`, aligned with SPEC.md and
+/// the Python/TypeScript SDKs — pagination is required above this ceiling).
+pub const MAX_CAP_INDEX_ENTRIES: usize = 4_096;
 /// Upper bound on steps in an `EXEC_DAG` payload.
 pub const MAX_DAG_STEPS: usize = 64;
 
@@ -1145,16 +1146,17 @@ mod tests {
 
     #[test]
     fn audit_regression_wire_bounds_utf8_flags_and_trailing_bytes() {
-        // 1. 4-byte CAP_INDEX claiming 65,536 entries must fail without giant allocation.
-        let bomb = 65_536u32.to_le_bytes();
+        // 1. 4-byte CAP_INDEX claiming MAX_CAP_INDEX_ENTRIES + 1 entries must fail without a
+        //    giant allocation.
+        let bomb = (MAX_CAP_INDEX_ENTRIES as u32 + 1).to_le_bytes();
         assert_eq!(
             CapIndexPayload::decode_canon(&bomb),
             Err(ErrorCode::DecodeError)
         );
 
-        // 2. 5,000-entry CAP_INDEX round-trips identically (parity with SPEC/Python/TS).
+        // 2. 4,000-entry CAP_INDEX round-trips identically (parity with SPEC/Python/TS).
         let big = CapIndexPayload {
-            entries: (1..=5_000u32)
+            entries: (1..=4_000u32)
                 .map(|i| CapIndexEntry {
                     cap_id: i,
                     name: format!("c{i}"),
@@ -1168,7 +1170,23 @@ mod tests {
                 .unwrap()
                 .entries
                 .len(),
-            5_000
+            4_000
+        );
+
+        // 2b. A CAP_INDEX above the unified 4,096-entry ceiling is rejected on decode.
+        let oversize = CapIndexPayload {
+            entries: (1..=(MAX_CAP_INDEX_ENTRIES as u32 + 1))
+                .map(|i| CapIndexEntry {
+                    cap_id: i,
+                    name: format!("c{i}"),
+                    tags: "t".into(),
+                    schema_blake3: [0x11; 32],
+                })
+                .collect(),
+        };
+        assert_eq!(
+            CapIndexPayload::decode_canon(&oversize.encode_canon()),
+            Err(ErrorCode::DecodeError)
         );
 
         // 3. Mid-codepoint UTF-8 string > 64 KiB must never emit invalid UTF-8.

@@ -1070,3 +1070,22 @@ async fn zep_client_unified_e2e_over_quic_wss_shm_and_wal_resume() {
     daemon.shutdown().await;
     let _ = fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn audit_regression_refuses_non_loopback_http_without_explicit_config() {
+    let root = TmpDir::new("bind_refusal");
+    let mut cfg = DaemonConfig::local_ephemeral(root.0.clone(), "bind-refusal-secret");
+    cfg.services_dir = None;
+    cfg.http_addr = "0.0.0.0:0".parse().unwrap();
+
+    match RunningDaemon::start(cfg).await {
+        Ok(daemon) => {
+            daemon.shutdown().await;
+            panic!("non-loopback HTTP bind must be refused without explicit opt-in");
+        }
+        Err(e) => assert!(
+            e.to_string().contains("non-loopback"),
+            "unexpected error: {e}"
+        ),
+    }
+}

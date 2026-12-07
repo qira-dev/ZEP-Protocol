@@ -99,7 +99,7 @@ All integers are unsigned little-endian. Primitive helpers:
 
 | Payload | Exact `ZEP-Canon` / Wire Byte Layout | Golden Vector |
 | :--- | :--- | :--- |
-| `CapIndexPayload` | `u32 count` (`<= 65536`) `|| count * (u32 cap_id || hash32 schema_blake3 || str name || str tags)` | `spec/vectors/cap_index_canon.bin` |
+| `CapIndexPayload` | `u32 count` (`<= 4096`) `|| count * (u32 cap_id || hash32 schema_blake3 || str name || str tags)` | `spec/vectors/cap_index_canon.bin` |
 | `CapSchemaResponse` | `u32 cap_id || hash32 schema_blake3 || bytes schema_bytes` | `spec/vectors/cap_schema_canon.bin` |
 | `ExecRequest` | `u32 cap_id || hash32 schema_blake3 || u128 idempotency_key || bytes arg` | `spec/vectors/exec_canon.bin` |
 | `ExecDagRequest` | `u128 idempotency_key || u32 count` (`<= 64`) `|| count * (u32 cap_id || hash32 schema_blake3 || bytes arg)` | `spec/vectors/exec_dag_canon.bin` |

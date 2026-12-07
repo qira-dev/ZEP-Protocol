@@ -244,7 +244,11 @@ impl RunningDaemon {
             .owner_approval_pubkey
             .unwrap_or_else(|| root_auth.public_bytes());
 
-        let idx_canon = worker.registry().index_payload().encode_canon();
+        let idx_canon = worker
+            .registry()
+            .index_payload()
+            .try_encode_canon()
+            .map_err(NetError::Wire)?;
         let cap_digest = hex_encode(&schema_hash(&idx_canon));
         let noise_pub_hex = hex_encode(&noise_kp.public_bytes());
         let root_pub_hex = hex_encode(&root_auth.public_bytes());
@@ -1470,7 +1474,20 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     .registry()
                     .filtered_index_payload(&vc.effective_scope.cap_ids);
                 let bytes = if use_canon {
-                    idx.encode_canon()
+                    match idx.try_encode_canon() {
+                        Ok(b) => b,
+                        Err(code) => {
+                            send_e2ee_error(
+                                &mut transport,
+                                sess,
+                                hdr.stream_id,
+                                code,
+                                "CAP_INDEX string exceeds 65535 UTF-8 bytes",
+                            )
+                            .await;
+                            break;
+                        }
+                    }
                 } else {
                     idx.encode()
                 };
@@ -1584,6 +1601,17 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                 br#"{"subscribed":true}"#.to_vec(),
                             );
                             for ev in events {
+                                let Ok(encoded) = ev.try_encode_canon() else {
+                                    send_e2ee_error(
+                                        &mut transport,
+                                        sess,
+                                        hdr.stream_id,
+                                        ErrorCode::PayloadTooLarge,
+                                        "EVENT uri exceeds 65535 UTF-8 bytes",
+                                    )
+                                    .await;
+                                    continue;
+                                };
                                 let _ = send_e2ee(
                                     &mut transport,
                                     sess,
@@ -1591,7 +1619,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                     flags::END_STREAM | flags::CODEC_CANON,
                                     Lane::Interactive,
                                     hdr.stream_id,
-                                    &ev.encode_canon(),
+                                    &encoded,
                                 )
                                 .await;
                             }
@@ -1684,7 +1712,17 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         args_blake3: schema_hash(&req.arg),
                         summary: format!("Approve cap_id={} execution", req.cap_id),
                     };
-                    let encoded = areq.encode_canon();
+                    let Ok(encoded) = areq.try_encode_canon() else {
+                        send_e2ee_error(
+                            &mut transport,
+                            sess,
+                            hdr.stream_id,
+                            ErrorCode::PayloadTooLarge,
+                            "approval summary exceeds 65535 UTF-8 bytes",
+                        )
+                        .await;
+                        continue;
+                    };
                     pending_approval = Some(PendingApproval::Single {
                         expected: areq,
                         exec_req: req,
@@ -1884,7 +1922,19 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                         .await;
                                     }
                                     Ok(Err(next_pending)) => {
-                                        let encoded = next_pending.expected().encode_canon();
+                                        let Ok(encoded) =
+                                            next_pending.expected().try_encode_canon()
+                                        else {
+                                            send_e2ee_error(
+                                                &mut transport,
+                                                sess,
+                                                orig_stream,
+                                                ErrorCode::PayloadTooLarge,
+                                                "approval summary exceeds 65535 UTF-8 bytes",
+                                            )
+                                            .await;
+                                            continue;
+                                        };
                                         pending_approval = Some(next_pending);
                                         let _ = send_e2ee(
                                             &mut transport,
@@ -2016,7 +2066,17 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                         .await;
                     }
                     Ok(Err(next_pending)) => {
-                        let encoded = next_pending.expected().encode_canon();
+                        let Ok(encoded) = next_pending.expected().try_encode_canon() else {
+                            send_e2ee_error(
+                                &mut transport,
+                                sess,
+                                hdr.stream_id,
+                                ErrorCode::PayloadTooLarge,
+                                "approval summary exceeds 65535 UTF-8 bytes",
+                            )
+                            .await;
+                            continue;
+                        };
                         pending_approval = Some(next_pending);
                         let _ = send_e2ee(
                             &mut transport,

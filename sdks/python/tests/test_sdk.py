@@ -188,11 +188,17 @@ class TestGoldenVectors(unittest.TestCase):
             FrameHeader.decode(bad_hdr.encode())
         self.assertEqual(ctx.exception.code, ErrorCode.DECODE_ERROR)
 
-        # UTF-8 char-boundary truncation (>65535 bytes of 4-byte emoji) decodes cleanly
+        # q03: >65535-byte UTF-8 strings are rejected, never silently truncated/split.
         long_emoji = "😀" * 20000
-        encoded = ProgressPayload(1, 1, 2, long_emoji).encode_canon()
-        decoded = ProgressPayload.decode_canon(encoded)
-        self.assertTrue(len(decoded.stage.encode("utf-8")) <= 0xFFFF)
+        with self.assertRaises(ZepWireError) as ctx:
+            ProgressPayload(1, 1, 2, long_emoji).encode_canon()
+        self.assertEqual(ctx.exception.code, ErrorCode.PAYLOAD_TOO_LARGE)
+        # Exactly 65535 UTF-8 bytes is legal and round-trips intact.
+        exact = "a" * 0xFFFF
+        self.assertEqual(
+            ProgressPayload.decode_canon(ProgressPayload(1, 1, 2, exact).encode_canon()).stage,
+            exact,
+        )
 
         # ErrorPayload, WindowUpdatePayload, ResumePayload, SlabDescriptor roundtrip
         ep = ErrorPayload(ErrorCode.SCOPE_DENIED, "no access")

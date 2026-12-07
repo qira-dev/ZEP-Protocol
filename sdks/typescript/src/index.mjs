@@ -246,16 +246,14 @@ class CanonWriter {
   }
   str(s) {
     const raw = textEncoder.encode(s);
-    let len = raw.length;
-    if (len > 0xffff) {
-      // Truncate cleanly on a UTF-8 codepoint boundary (never split continuation bytes).
-      len = 0xffff;
-      while (len > 0 && (raw[len] & 0xc0) === 0x80) {
-        len--;
-      }
+    if (raw.length > 0xffff) {
+      // q03: reject rather than silently truncating (which could change a resource URI).
+      throw new RangeError(
+        `ZEP-Canon string is ${raw.length} UTF-8 bytes; limit is 65535`,
+      );
     }
-    this.u16(len);
-    this.pushRaw(raw.subarray(0, len));
+    this.u16(raw.length);
+    this.pushRaw(raw);
   }
   bytes(b) {
     this.u32(b.length);

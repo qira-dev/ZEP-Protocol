@@ -103,13 +103,28 @@ impl FlowController {
     }
 }
 
+/// Aging threshold (in enqueue ticks) after which a lower-priority frame is promoted so that
+/// no lane can be starved indefinitely by a sustained higher-priority flood.
+pub const SCHEDULER_AGING_TICKS: u64 = 256;
+
 /// Strict 4-lane priority scheduler:
 /// `Control (0)` > `Interactive (1)` > `ToolCall (2)` > `BulkStream (3)`.
-/// Guarantees `CANCEL`, `CLOSE`, `WINDOW_UPDATE`, and `HEARTBEAT` always preempt bulk transfers.
+/// Guarantees `CANCEL`, `CLOSE`, `WINDOW_UPDATE`, and `HEARTBEAT` always preempt bulk transfers,
+/// while age-based promotion guarantees every queued frame is drained within a bounded window.
 #[derive(Debug)]
 pub struct PriorityScheduler<T> {
-    lanes: [VecDeque<T>; 4],
+    lanes: [VecDeque<(u64, T)>; 4],
     max_len: usize,
+    tick: u64,
+}
+
+fn lane_from_index(idx: usize) -> Lane {
+    match idx {
+        0 => Lane::Control,
+        1 => Lane::Interactive,
+        2 => Lane::ToolCall,
+        _ => Lane::BulkStream,
+    }
 }
 
 impl<T> Default for PriorityScheduler<T> {
@@ -132,6 +147,7 @@ impl<T> PriorityScheduler<T> {
                 VecDeque::new(),
             ],
             max_len,
+            tick: 0,
         }
     }
 
@@ -152,7 +168,8 @@ impl<T> PriorityScheduler<T> {
                 return Err(ErrorCode::FlowControlViolation);
             }
         }
-        self.lanes[target].push_back(item);
+        self.tick = self.tick.wrapping_add(1);
+        self.lanes[target].push_back((self.tick, item));
         Ok(())
     }
 
@@ -161,15 +178,28 @@ impl<T> PriorityScheduler<T> {
     }
 
     pub fn dequeue(&mut self) -> Option<(Lane, T)> {
-        let order = [
-            Lane::Control,
-            Lane::Interactive,
-            Lane::ToolCall,
-            Lane::BulkStream,
-        ];
-        for lane in order {
-            if let Some(item) = self.lanes[lane as usize].pop_front() {
-                return Some((lane, item));
+        // 1. Age-based promotion: drain the oldest frame that has waited `SCHEDULER_AGING_TICKS`,
+        //    regardless of lane, so no priority class can starve another indefinitely.
+        let mut aged: Option<(usize, u64)> = None;
+        for idx in 0..4 {
+            if let Some(&(queued_at, _)) = self.lanes[idx].front() {
+                if self.tick.saturating_sub(queued_at) >= SCHEDULER_AGING_TICKS
+                    && aged.is_none_or(|(_, oldest)| queued_at < oldest)
+                {
+                    aged = Some((idx, queued_at));
+                }
+            }
+        }
+        if let Some((idx, _)) = aged {
+            return self.lanes[idx]
+                .pop_front()
+                .map(|(_, item)| (lane_from_index(idx), item));
+        }
+
+        // 2. Otherwise strict priority order.
+        for (idx, lane) in self.lanes.iter_mut().enumerate() {
+            if let Some((_, item)) = lane.pop_front() {
+                return Some((lane_from_index(idx), item));
             }
         }
         None
@@ -214,7 +244,9 @@ mod tests {
     #[test]
     fn control_lane_strictly_preempts_bulk_stream() {
         let mut sched = PriorityScheduler::new();
-        for i in 0..1000u32 {
+        // Stay below SCHEDULER_AGING_TICKS so strict priority is the deciding rule here;
+        // age-based promotion is covered by `aging_prevents_lower_lane_starvation`.
+        for i in 0..100u32 {
             sched.enqueue(Lane::BulkStream, format!("bulk-{i}"));
         }
         sched.enqueue(Lane::ToolCall, "exec-1".to_owned());
@@ -270,5 +302,25 @@ mod tests {
         sched.try_enqueue(Lane::Control, 777).unwrap();
         assert_eq!(sched.len(), 8);
         assert_eq!(sched.dequeue(), Some((Lane::Control, 777)));
+    }
+
+    #[test]
+    fn aging_prevents_lower_lane_starvation() {
+        let mut sched = PriorityScheduler::new();
+        sched.enqueue(Lane::BulkStream, "old-bulk".to_owned());
+        for i in 0..SCHEDULER_AGING_TICKS {
+            sched.enqueue(Lane::Control, i.to_string());
+        }
+        assert_eq!(
+            sched.dequeue(),
+            Some((Lane::BulkStream, "old-bulk".to_owned())),
+            "an aged bulk frame must be promoted ahead of the Control backlog"
+        );
+
+        // Below the ageing threshold, strict priority still wins.
+        let mut sched = PriorityScheduler::new();
+        sched.enqueue(Lane::BulkStream, "fresh");
+        sched.enqueue(Lane::Control, "ctl");
+        assert_eq!(sched.dequeue(), Some((Lane::Control, "ctl")));
     }
 }

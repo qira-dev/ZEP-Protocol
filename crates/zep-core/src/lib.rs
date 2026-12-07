@@ -90,7 +90,9 @@ impl SessionFsm {
             (SessionState::Handshake, Opcode::Auth) | (SessionState::AuthWait, Opcode::Auth) => {
                 SessionState::Ready
             }
-            (SessionState::Recovering, Opcode::Resume) => SessionState::Ready,
+            // A crash-recovered session must re-authenticate before it may RESUME; this closes
+            // the window where a resumed epoch could replay WAL frames under a stale capability.
+            (SessionState::Recovering, Opcode::Auth) => SessionState::Ready,
             (
                 SessionState::Ready,
                 Opcode::CapIndex
@@ -310,7 +312,8 @@ mod tests {
             }
         }
 
-        // Recovering: only Resume -> Ready (and Error -> Closed) allowed, and epoch increments
+        // Recovering: a crash-recovered session must re-AUTH before RESUME; Resume without a
+        // fresh authentication is rejected (and Error -> Closed is always allowed).
         for &op in &all_ops {
             let mut fsm = SessionFsm::new(1);
             assert_eq!(fsm.on_frame(Opcode::Hello, 1), Ok(SessionState::AuthWait));
@@ -319,13 +322,23 @@ mod tests {
             assert_eq!(fsm.epoch(), 2);
             let res = fsm.on_frame(op, 1); // seq resets cleanly on new ring epoch
             match op {
-                Opcode::Resume => assert_eq!(res, Ok(SessionState::Ready)),
+                Opcode::Auth => assert_eq!(res, Ok(SessionState::Ready)),
                 Opcode::Error => assert_eq!(res, Ok(SessionState::Closed)),
                 _ => {
                     assert_eq!(res, Err(ErrorCode::InvalidState), "Recovering + {op:?}");
                     assert_eq!(fsm.state(), SessionState::Closed);
                 }
             }
+        }
+
+        // After re-authentication in Recovering, RESUME is accepted from Ready.
+        {
+            let mut fsm = SessionFsm::new(1);
+            assert_eq!(fsm.on_frame(Opcode::Hello, 1), Ok(SessionState::AuthWait));
+            assert_eq!(fsm.on_frame(Opcode::Auth, 2), Ok(SessionState::Ready));
+            assert_eq!(fsm.on_peer_crash(), Ok(2));
+            assert_eq!(fsm.on_frame(Opcode::Auth, 1), Ok(SessionState::Ready));
+            assert_eq!(fsm.on_frame(Opcode::Resume, 2), Ok(SessionState::Ready));
         }
 
         // Draining: only Close / Error -> Closed allowed

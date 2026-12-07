@@ -83,7 +83,7 @@ fn verify_all_v4_golden_binary_vectors() {
             },
         ],
     };
-    let cap_index_bytes = cap_index.encode_canon();
+    let cap_index_bytes = cap_index.try_encode_canon().unwrap();
     check_or_write("cap_index_canon.bin", &cap_index_bytes);
     assert_eq!(
         CapIndexPayload::decode_canon(&cap_index_bytes).unwrap(),
@@ -168,7 +168,7 @@ fn verify_all_v4_golden_binary_vectors() {
         total: 100,
         stage: "indexing".into(),
     };
-    let progress_bytes = progress.encode_canon();
+    let progress_bytes = progress.try_encode_canon().unwrap();
     check_or_write("progress_canon.bin", &progress_bytes);
     assert_eq!(
         ProgressPayload::decode_canon(&progress_bytes).unwrap(),
@@ -181,7 +181,7 @@ fn verify_all_v4_golden_binary_vectors() {
         unsubscribe: false,
         uri: "file:///workspace/*".into(),
     };
-    let sub_bytes = sub.encode_canon();
+    let sub_bytes = sub.try_encode_canon().unwrap();
     check_or_write("subscribe_canon.bin", &sub_bytes);
     assert_eq!(SubscribePayload::decode_canon(&sub_bytes).unwrap(), sub);
 
@@ -193,7 +193,7 @@ fn verify_all_v4_golden_binary_vectors() {
         uri: "file:///workspace/a.rs".into(),
         data: br#"{"event":"modified"}"#.to_vec(),
     };
-    let ev_bytes = ev.encode_canon();
+    let ev_bytes = ev.try_encode_canon().unwrap();
     check_or_write("event_canon.bin", &ev_bytes);
     assert_eq!(EventPayload::decode_canon(&ev_bytes).unwrap(), ev);
 
@@ -204,7 +204,7 @@ fn verify_all_v4_golden_binary_vectors() {
         args_blake3: [0xAB; 32],
         summary: "write_file Cargo.toml".into(),
     };
-    let app_req_bytes = app_req.encode_canon();
+    let app_req_bytes = app_req.try_encode_canon().unwrap();
     check_or_write("approval_req_canon.bin", &app_req_bytes);
     assert_eq!(
         ApprovalReqPayload::decode_canon(&app_req_bytes).unwrap(),

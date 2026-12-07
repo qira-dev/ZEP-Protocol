@@ -708,7 +708,8 @@ async fn run_client_flow<T: ZepTransport>(
         unsubscribe: false,
         uri: format!("file://{}/hello.txt", root_dir.display()),
     }
-    .encode_canon();
+    .try_encode_canon()
+    .unwrap();
     let seq = cli.next_seq();
     let (h, ct) = sess
         .seal_frame(

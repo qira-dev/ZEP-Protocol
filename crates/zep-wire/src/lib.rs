@@ -489,14 +489,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) {
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), ErrorCode> {
     let bytes = s.as_bytes();
-    let mut len = bytes.len().min(u16::MAX as usize);
-    while len > 0 && !s.is_char_boundary(len) {
-        len -= 1;
-    }
-    out.extend_from_slice(&(len as u16).to_le_bytes());
-    out.extend_from_slice(&bytes[..len]);
+    // `q03`: reject instead of silently truncating a >u16::MAX string.
+    let len = u16::try_from(bytes.len()).map_err(|_| ErrorCode::PayloadTooLarge)?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,11 +505,26 @@ pub struct ErrorPayload {
 }
 
 impl ErrorPayload {
-    pub fn encode(&self) -> Vec<u8> {
+    /// Fallible encoding: rejects diagnostic messages above 65,535 UTF-8 bytes (`q03`).
+    pub fn try_encode(&self) -> Result<Vec<u8>, ErrorCode> {
         let mut out = Vec::with_capacity(4 + self.message.len());
         out.extend_from_slice(&(self.code as u16).to_le_bytes());
-        push_str(&mut out, &self.message);
-        out
+        push_str(&mut out, &self.message)?;
+        Ok(out)
+    }
+
+    /// Infallible wire encoder used on error paths. An over-long diagnostic is replaced by an
+    /// explicit `PayloadTooLarge` frame — never silently truncated.
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().unwrap_or_else(|_| {
+            let fallback = ErrorPayload {
+                code: ErrorCode::PayloadTooLarge,
+                message: "error message exceeds 65535 UTF-8 bytes".to_owned(),
+            };
+            fallback
+                .try_encode()
+                .unwrap_or_else(|_| (ErrorCode::ExecFailed as u16).to_le_bytes().to_vec())
+        })
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, ErrorCode> {
@@ -1013,7 +1027,7 @@ mod tests {
 
         let idx = sample_index();
         assert_eq!(
-            CapIndexPayload::decode_canon(&idx.encode_canon()).unwrap(),
+            CapIndexPayload::decode_canon(&idx.try_encode_canon().unwrap()).unwrap(),
             idx
         );
         let dag = sample_dag();
@@ -1067,7 +1081,7 @@ mod tests {
             stage: "compiling".into(),
         };
         assert_eq!(
-            ProgressPayload::decode_canon(&prog.encode_canon()).unwrap(),
+            ProgressPayload::decode_canon(&prog.try_encode_canon().unwrap()).unwrap(),
             prog
         );
 
@@ -1077,7 +1091,7 @@ mod tests {
             uri: "file:///workspace/src".into(),
         };
         assert_eq!(
-            SubscribePayload::decode_canon(&sub.encode_canon()).unwrap(),
+            SubscribePayload::decode_canon(&sub.try_encode_canon().unwrap()).unwrap(),
             sub
         );
 
@@ -1088,7 +1102,10 @@ mod tests {
             uri: "file:///workspace/src/main.rs".into(),
             data: br#"{"changed":true}"#.to_vec(),
         };
-        assert_eq!(EventPayload::decode_canon(&ev.encode_canon()).unwrap(), ev);
+        assert_eq!(
+            EventPayload::decode_canon(&ev.try_encode_canon().unwrap()).unwrap(),
+            ev
+        );
 
         let areq = ApprovalReqPayload {
             approval_id: 99,
@@ -1097,7 +1114,7 @@ mod tests {
             summary: "Push commits to origin/main".into(),
         };
         assert_eq!(
-            ApprovalReqPayload::decode_canon(&areq.encode_canon()).unwrap(),
+            ApprovalReqPayload::decode_canon(&areq.try_encode_canon().unwrap()).unwrap(),
             areq
         );
 
@@ -1166,7 +1183,7 @@ mod tests {
                 .collect(),
         };
         assert_eq!(
-            CapIndexPayload::decode_canon(&big.encode_canon())
+            CapIndexPayload::decode_canon(&big.try_encode_canon().unwrap())
                 .unwrap()
                 .entries
                 .len(),
@@ -1185,19 +1202,20 @@ mod tests {
                 .collect(),
         };
         assert_eq!(
-            CapIndexPayload::decode_canon(&oversize.encode_canon()),
+            CapIndexPayload::decode_canon(&oversize.try_encode_canon().unwrap()),
             Err(ErrorCode::DecodeError)
         );
 
-        // 3. Mid-codepoint UTF-8 string > 64 KiB must never emit invalid UTF-8.
+        // 3. q03: a >64 KiB UTF-8 string is rejected, never silently truncated or split.
         let long_utf8 = "€".repeat(25_000); // 75,000 bytes (3 bytes/char)
         let ep = ErrorPayload {
             code: ErrorCode::ExecFailed,
             message: long_utf8.clone(),
         };
+        assert_eq!(ep.try_encode(), Err(ErrorCode::PayloadTooLarge));
         let dec_ep = ErrorPayload::decode(&ep.encode()).unwrap();
+        assert_eq!(dec_ep.code, ErrorCode::PayloadTooLarge);
         assert!(dec_ep.message.len() <= u16::MAX as usize);
-        assert!(dec_ep.message.chars().all(|c| c == '€'));
 
         let prog = ProgressPayload {
             stream_id: 1,
@@ -1205,8 +1223,27 @@ mod tests {
             total: 2,
             stage: long_utf8,
         };
-        let dec_prog = ProgressPayload::decode_canon(&prog.encode_canon()).unwrap();
-        assert!(dec_prog.stage.len() <= u16::MAX as usize);
+        assert_eq!(
+            prog.try_encode_canon(),
+            Err(ErrorCode::PayloadTooLarge),
+            "over-long stage must be rejected, not truncated"
+        );
+
+        // Exactly 65,535 UTF-8 bytes is the largest legal string and round-trips intact.
+        let exact = ProgressPayload {
+            stream_id: 1,
+            completed: 1,
+            total: 2,
+            stage: "a".repeat(u16::MAX as usize),
+        };
+        let exact_bytes = exact.try_encode_canon().unwrap();
+        assert_eq!(
+            ProgressPayload::decode_canon(&exact_bytes)
+                .unwrap()
+                .stage
+                .len(),
+            u16::MAX as usize
+        );
 
         // 4. ErrorPayload rejects trailing bytes.
         let mut padded = ErrorPayload {

@@ -280,8 +280,10 @@ pub unsafe extern "C" fn zep_worker_cap_index_canon(
             return ErrorCode::DecodeError as i32;
         }
         let h = unsafe { &*handle };
-        let bytes = h.worker.registry().index_payload().encode_canon();
-        write_owned_buf(bytes, out_ptr, out_len)
+        match h.worker.registry().index_payload().try_encode_canon() {
+            Ok(bytes) => write_owned_buf(bytes, out_ptr, out_len),
+            Err(code) => code as i32,
+        }
     }))
     .unwrap_or(ErrorCode::ExecFailed as i32)
 }
@@ -568,7 +570,10 @@ pub unsafe extern "C" fn zep_client_cap_index_canon(
             return ErrorCode::InvalidState as i32;
         };
         match h.rt.block_on(cli.cap_index()) {
-            Ok(idx) => write_owned_buf(idx.encode_canon(), out_ptr, out_len),
+            Ok(idx) => match idx.try_encode_canon() {
+                Ok(bytes) => write_owned_buf(bytes, out_ptr, out_len),
+                Err(code) => code as i32,
+            },
             Err(e) => net_err_to_code(&e),
         }
     }))

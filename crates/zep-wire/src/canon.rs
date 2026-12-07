@@ -211,13 +211,14 @@ pub struct ProgressPayload {
 }
 
 impl ProgressPayload {
-    pub fn encode_canon(&self) -> Vec<u8> {
+    /// Fallible canonical encoding: rejects `stage` strings above 65,535 UTF-8 bytes (`q03`).
+    pub fn try_encode_canon(&self) -> Result<Vec<u8>, ErrorCode> {
         let mut out = Vec::with_capacity(22 + self.stage.len());
         out.extend_from_slice(&self.stream_id.to_le_bytes());
         out.extend_from_slice(&self.completed.to_le_bytes());
         out.extend_from_slice(&self.total.to_le_bytes());
-        push_str(&mut out, &self.stage);
-        out
+        push_str(&mut out, &self.stage)?;
+        Ok(out)
     }
 
     pub fn decode_canon(buf: &[u8]) -> Result<Self, ErrorCode> {
@@ -245,12 +246,13 @@ pub struct SubscribePayload {
 }
 
 impl SubscribePayload {
-    pub fn encode_canon(&self) -> Vec<u8> {
+    /// Fallible canonical encoding: rejects `uri` strings above 65,535 UTF-8 bytes (`q03`).
+    pub fn try_encode_canon(&self) -> Result<Vec<u8>, ErrorCode> {
         let mut out = Vec::with_capacity(7 + self.uri.len());
         out.extend_from_slice(&self.sub_id.to_le_bytes());
         out.push(u8::from(self.unsubscribe));
-        push_str(&mut out, &self.uri);
-        out
+        push_str(&mut out, &self.uri)?;
+        Ok(out)
     }
 
     pub fn decode_canon(buf: &[u8]) -> Result<Self, ErrorCode> {
@@ -281,14 +283,15 @@ pub struct EventPayload {
 }
 
 impl EventPayload {
-    pub fn encode_canon(&self) -> Vec<u8> {
+    /// Fallible canonical encoding: rejects `uri` strings above 65,535 UTF-8 bytes (`q03`).
+    pub fn try_encode_canon(&self) -> Result<Vec<u8>, ErrorCode> {
         let mut out = Vec::with_capacity(20 + self.uri.len() + self.data.len());
         out.extend_from_slice(&self.sub_id.to_le_bytes());
         out.extend_from_slice(&self.revision.to_le_bytes());
         out.extend_from_slice(&(self.media_type as u16).to_le_bytes());
-        push_str(&mut out, &self.uri);
+        push_str(&mut out, &self.uri)?;
         push_bytes(&mut out, &self.data);
-        out
+        Ok(out)
     }
 
     pub fn decode_canon(buf: &[u8]) -> Result<Self, ErrorCode> {
@@ -320,13 +323,14 @@ pub struct ApprovalReqPayload {
 }
 
 impl ApprovalReqPayload {
-    pub fn encode_canon(&self) -> Vec<u8> {
+    /// Fallible canonical encoding: rejects `summary` strings above 65,535 UTF-8 bytes (`q03`).
+    pub fn try_encode_canon(&self) -> Result<Vec<u8>, ErrorCode> {
         let mut out = Vec::with_capacity(46 + self.summary.len());
         out.extend_from_slice(&self.approval_id.to_le_bytes());
         out.extend_from_slice(&self.cap_id.to_le_bytes());
         out.extend_from_slice(&self.args_blake3);
-        push_str(&mut out, &self.summary);
-        out
+        push_str(&mut out, &self.summary)?;
+        Ok(out)
     }
 
     pub fn decode_canon(buf: &[u8]) -> Result<Self, ErrorCode> {
@@ -396,17 +400,18 @@ impl ApprovalRespPayload {
 // ---------- Canonical Encoders/Decoders for Core Payloads (Cross-Language Parity) ----------
 
 impl CapIndexPayload {
-    /// Language-neutral `ZEP-Canon` binary encoding.
-    pub fn encode_canon(&self) -> Vec<u8> {
+    /// Fallible language-neutral `ZEP-Canon` encoding (`q03`: rejects names/tags above
+    /// 65,535 UTF-8 bytes instead of silently truncating them).
+    pub fn try_encode_canon(&self) -> Result<Vec<u8>, ErrorCode> {
         let mut out = Vec::with_capacity(4 + self.entries.len() * 64);
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.cap_id.to_le_bytes());
             out.extend_from_slice(&e.schema_blake3);
-            push_str(&mut out, &e.name);
-            push_str(&mut out, &e.tags);
+            push_str(&mut out, &e.name)?;
+            push_str(&mut out, &e.tags)?;
         }
-        out
+        Ok(out)
     }
 
     pub fn decode_canon(buf: &[u8]) -> Result<Self, ErrorCode> {
@@ -637,14 +642,14 @@ impl<'a> CanonReader<'a> {
     }
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) {
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), ErrorCode> {
     let bytes = s.as_bytes();
-    let mut len = bytes.len().min(u16::MAX as usize);
-    while len > 0 && !s.is_char_boundary(len) {
-        len -= 1;
-    }
-    out.extend_from_slice(&(len as u16).to_le_bytes());
-    out.extend_from_slice(&bytes[..len]);
+    // `q03`: strings are u16-length-prefixed on the wire. Reject instead of silently
+    // truncating (which could split a UTF-8 sequence or change a resource URI).
+    let len = u16::try_from(bytes.len()).map_err(|_| ErrorCode::PayloadTooLarge)?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {

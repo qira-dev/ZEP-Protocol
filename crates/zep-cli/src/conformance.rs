@@ -164,7 +164,7 @@ pub async fn run_conformance_suite() -> Result<(), String> {
                 total: 10,
                 stage: "run".into(),
             };
-            if ProgressPayload::decode_canon(&p.encode_canon()) != Ok(p) {
+            if ProgressPayload::decode_canon(&p.try_encode_canon().unwrap()) != Ok(p) {
                 return Err("ProgressPayload failed".into());
             }
             let s = SubscribePayload {
@@ -172,7 +172,7 @@ pub async fn run_conformance_suite() -> Result<(), String> {
                 unsubscribe: false,
                 uri: "file:///a".into(),
             };
-            if SubscribePayload::decode_canon(&s.encode_canon()) != Ok(s) {
+            if SubscribePayload::decode_canon(&s.try_encode_canon().unwrap()) != Ok(s) {
                 return Err("SubscribePayload failed".into());
             }
             let e = EventPayload {
@@ -182,7 +182,7 @@ pub async fn run_conformance_suite() -> Result<(), String> {
                 uri: "file:///a".into(),
                 data: b"{}".to_vec(),
             };
-            if EventPayload::decode_canon(&e.encode_canon()) != Ok(e) {
+            if EventPayload::decode_canon(&e.try_encode_canon().unwrap()) != Ok(e) {
                 return Err("EventPayload failed".into());
             }
             Ok("ZEP-Canon round-trip + multimodal PNG + strict trailing-byte guard".into())

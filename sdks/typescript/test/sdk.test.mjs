@@ -293,11 +293,20 @@ test("Audit regressions: integer bounds, UTF-8 truncation, new codecs, binary fr
   assert.throws(() => encodeResultCanon({ status: -1, body: new Uint8Array() }), RangeError);
   assert.throws(() => encodeResultCanon({ status: Number.NaN, body: new Uint8Array() }), RangeError);
 
-  // UTF-8 boundary truncation of >65535B multi-byte emoji string decodes cleanly
+  // q03: >65535-byte UTF-8 strings are rejected, never silently truncated/split.
   const longEmoji = "😀".repeat(20000);
-  const encProg = encodeProgressCanon({ streamId: 1, completed: 1n, total: 2n, stage: longEmoji });
-  const decProg = decodeProgressCanon(encProg);
-  assert.ok(new TextEncoder().encode(decProg.stage).length <= 0xffff);
+  assert.throws(
+    () => encodeProgressCanon({ streamId: 1, completed: 1n, total: 2n, stage: longEmoji }),
+    RangeError,
+  );
+  // Exactly 65535 UTF-8 bytes is legal and round-trips intact.
+  const exact = "a".repeat(0xffff);
+  assert.equal(
+    decodeProgressCanon(
+      encodeProgressCanon({ streamId: 1, completed: 1n, total: 2n, stage: exact }),
+    ).stage,
+    exact,
+  );
 
   // ErrorPayload, WindowUpdate, ResumePayload, SlabDescriptor, BinaryFrame roundtrip
   const errObj = { code: ErrorCode.SCOPE_DENIED, message: "denied" };

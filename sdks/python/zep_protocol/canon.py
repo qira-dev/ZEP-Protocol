@@ -248,11 +248,12 @@ class _CanonReader:
 def _push_str(out: bytearray, s: str) -> None:
     b = s.encode("utf-8")
     if len(b) > 0xFFFF:
-        # Truncate cleanly on a UTF-8 codepoint boundary (never split multi-byte sequences).
-        end = 0xFFFF
-        while end > 0 and (b[end] & 0xC0) == 0x80:
-            end -= 1
-        b = b[:end]
+        # q03: reject rather than silently truncating a UTF-8 string (which could change a
+        # resource URI or split a codepoint). Peers must paginate instead.
+        raise ZepWireError(
+            ErrorCode.PAYLOAD_TOO_LARGE,
+            f"string is {len(b)} UTF-8 bytes; ZEP-Canon limit is 65535",
+        )
     out += struct.pack("<H", len(b))
     out += b
 

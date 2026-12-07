@@ -12,11 +12,53 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(all(unix, not(target_os = "linux")), windows))]
+use std::process::Command;
 use zep_sec::{random_u64, verify_domain_message, AuthorityKeypair};
 
 pub const WELL_KNOWN_PATH: &str = "/.well-known/zep.json";
 pub const TOKEN_EXCHANGE_PATH: &str = "/zep/token";
 const MANIFEST_SIG_DOMAIN: &[u8] = b"ZEP-MANIFEST-V1";
+
+/// Best-effort cross-platform PID liveness probe used to prune stale local service descriptors.
+/// Returns `true` when liveness cannot be determined, so an unknown probe never deletes a file.
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    pid != 0 && Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid != 0
+        && Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let filter = format!("PID eq {pid}");
+    Command::new("tasklist")
+        .args(["/FI", &filter, "/NH"])
+        .output()
+        .map(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.split_whitespace()
+                .any(|field| field == pid.to_string())
+        })
+        .unwrap_or(true)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_pid_alive(_pid: u32) -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportEndpoint {
@@ -404,6 +446,11 @@ pub fn discover_local_services(dir: &Path) -> Result<Vec<LocalServiceDescriptor>
         if let Ok(raw) = fs::read_to_string(&p) {
             if let Ok(desc) = serde_json::from_str::<LocalServiceDescriptor>(&raw) {
                 if desc.validate().is_ok() {
+                    // Prune descriptors whose daemon crashed without cleaning up.
+                    if !is_pid_alive(desc.pid) {
+                        let _ = fs::remove_file(&p);
+                        continue;
+                    }
                     out.push(desc);
                 }
             }
@@ -527,6 +574,18 @@ mod tests {
         let p = write_local_descriptor(&dir, &desc).unwrap();
         let found = discover_local_services(&dir).unwrap();
         assert_eq!(found, vec![desc.clone()]);
+
+        // A descriptor whose daemon PID is gone must be pruned and its file removed.
+        let mut stale = desc.clone();
+        stale.name = "stale-daemon".into();
+        stale.pid = u32::MAX;
+        let stale_path = write_local_descriptor(&dir, &stale).unwrap();
+        let found = discover_local_services(&dir).unwrap();
+        assert_eq!(found, vec![desc.clone()], "stale descriptor must be pruned");
+        assert!(
+            !stale_path.exists(),
+            "stale descriptor file must be removed"
+        );
 
         // Windows reserved device name & NTFS ADS colon must be rejected.
         let mut bad_desc = desc.clone();

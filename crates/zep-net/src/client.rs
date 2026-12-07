@@ -858,7 +858,8 @@ impl ZepClient {
             unsubscribe: false,
             uri: uri.to_owned(),
         }
-        .encode_canon();
+        .try_encode_canon()
+        .map_err(NetError::Wire)?;
         self.send_e2ee(
             Opcode::Subscribe,
             flags::END_STREAM | flags::CODEC_CANON,
@@ -884,7 +885,8 @@ impl ZepClient {
             unsubscribe: true,
             uri: uri.to_owned(),
         }
-        .encode_canon();
+        .try_encode_canon()
+        .map_err(NetError::Wire)?;
         self.send_e2ee(
             Opcode::Subscribe,
             flags::END_STREAM | flags::CODEC_CANON,

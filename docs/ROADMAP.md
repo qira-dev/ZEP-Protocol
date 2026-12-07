@@ -1,6 +1,6 @@
-# ZEP — Engineering Roadmap & Completed Milestones (`v5.0.0`)
+# ZEP — Engineering Roadmap & Completed Milestones (`v6.0.0`)
 
-This document tracks the architectural evolution of **ZEP (Zero-copy Execution Protocol)** from the original 6-phase foundation through standalone MCP/UTCP replacement (`v4.0.0`) and full adversarial audit hardening & remote client parity (**`v5.0.0`**, verified across Linux, macOS, and Windows CI).
+This document tracks the architectural evolution of **ZEP (Zero-copy Execution Protocol)** from the original 6-phase foundation through standalone MCP/UTCP replacement (`v4.0.0`), adversarial audit hardening (`v5.0.0`), and enterprise operations, 3-OS sandboxing & post-quantum readiness (**`v6.0.0`**).
 
 ## Release Milestone Summary
 
@@ -9,7 +9,8 @@ This document tracks the architectural evolution of **ZEP (Zero-copy Execution P
 | **`v2.1.0`** | Phases 1–6 foundation: 32B header + CRC32C, Linux `memfd` SHM, `Noise_IK`/`XX`, `zep-cap`, `FlowController`, `JobWal`, QUIC/WSS, MCP/UTCP bridge | Shipped |
 | **`v3.1.0`** | `rkyv`/`bytecheck` zero-copy codecs, `F_SEAL_WRITE` immutable slabs (`>1.6 GiB/s`), QUIC 0-RTT, full 13-tool sandboxed `PcNativeWorker`, head-to-head benchmark matrix | Shipped |
 | **`v4.0.0`** | Cross-language `ZEP-Canon` + 13 golden vectors, opcodes `0x0F`–`0x13`, multimodal `MediaType`, standalone `zepd` + `/.well-known/zep.json`, direct zero-MCP `zep-llm` drivers, `libzep` C-ABI, Python & TypeScript SDKs, 16-point `zep conformance` | Shipped |
-| **`v5.0.0`** | **Current Release:** `ed25519-dalek`/`x25519-dalek 3.0` (0 `cargo audit` advisories), mandatory `ZPOP` Proof-of-Possession, `ZEP-APPROVAL-V2` session-bound approvals, strict TLS 1.3 + `NoiseIkStrikeRegister`, atomic SHM soundness + Apple Silicon 16 KiB parity, fail-closed `zep-llm`, unified remote `ZepClient` (QUIC/WSS/SHM + HTTPS), remote `zep call`/`chat`/`conformance --target`, offline `attenuate-token`, Python `ZepRemoteClient`, and Linux C11 ASAN+UBSAN CI | **Shipped & 3/3 OS CI Verified** |
+| **`v5.0.0`** | `ed25519-dalek`/`x25519-dalek 3.0` (0 `cargo audit` advisories), mandatory `ZPOP` Proof-of-Possession, `ZEP-APPROVAL-V2` session-bound approvals, strict TLS 1.3 + `NoiseIkStrikeRegister`, atomic SHM soundness + Apple Silicon 16 KiB parity, fail-closed `zep-llm`, unified remote `ZepClient` (QUIC/WSS/SHM + HTTPS), remote `zep call`/`chat`/`conformance --target`, offline `attenuate-token`, Python `ZepRemoteClient`, and Linux C11 ASAN+UBSAN CI | Shipped |
+| **`v6.0.0`** | **Current Release:** `hyper 1.x` HTTP server, RFC 5869 `HMAC-BLAKE3`, Zstd payload compression (16 MiB zip-bomb cap), `EXEC_DAG` `$STEP[i]` + `DagPartialFailure`, RFC 8785 JCS schema pinning, `HELLO` capability negotiation + critical-bit TLV, HTTP/2-style `StreamTable` FSM, `CircuitBreaker`, `TenantQuotaTracker`, `ZEP-POLICY-V1` `PolicyEngine`, BLAKE3 hash-chained `AuditLogger` + `zep trace --audit`, dual-key rotation + encrypted `KeyRing` (`ZEP-KEYRING-ENC-V1`), multi-issuer `TrustBundle`, `ApprovalBroker`, `oidc_bearer`, post-quantum hybrid `Noise_IK` (`X25519+ML-KEM-768`), hardened 3-OS `zep service`, `O_NOFOLLOW` symlink-TOCTOU guard, Python `@zep_tool` & TS `defineZepTool` | **Shipped & 8/8 Gates Verified** |
 
 ---
 

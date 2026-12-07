@@ -794,7 +794,7 @@ pub mod hello_caps {
     pub const PQ_HYBRID_READY: u64 = 1 << 6;
 }
 
-/// Cipher suite identifier negotiated in `HELLO` (reserves hybrid PQ suite for v5.0+).
+/// Cipher suite identifier negotiated in `HELLO` (including hybrid PQ suite in v6.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum CipherSuite {

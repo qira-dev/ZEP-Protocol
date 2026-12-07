@@ -184,20 +184,20 @@ ZEP-Protocol/
 │   ├── CONFORMANCE.md             # 16-point local + 8-point remote conformance checklist
 │   └── vectors/                   # 13 golden binary test vectors (*.bin, protected in .gitattributes)
 ├── crates/
-│   ├── zep-wire/                  # [forbid(unsafe)] 32B header, CRC32C, 19 opcodes, ZEP-Canon + TLV, rkyv
-│   ├── zep-sec/                   # [forbid(unsafe)] Noise_IK/XX, ZPOP, Ed25519 zep-cap, BLAKE3 pin, APPROVAL-V2
-│   ├── zep-core/                  # [forbid(unsafe)] 19-opcode FSM, FlowController, PriorityScheduler, WAL, DAG, PubSub
+│   ├── zep-wire/                  # [forbid(unsafe)] 32B header, CRC32C, 19 opcodes, ZEP-Canon, Zstd, HELLO/TLV, rkyv
+│   ├── zep-sec/                   # [forbid(unsafe)] Noise_IK/XX + PQ Hybrid, ZPOP, KeyRing/TrustBundle, PolicyEngine, APPROVAL-V2
+│   ├── zep-core/                  # [forbid(unsafe)] 19-opcode FSM, StreamTable, FlowController, WAL/JobStore, DAG, CircuitBreaker, AuditLogger
 │   ├── zep-net/                   # [forbid(unsafe)] ZepTransport, unified ZepClient, TLS 1.3 QUIC/WSS, signed discovery
-│   ├── zep-bridge/                # [forbid(unsafe)] 13 sandboxed PC tools, pc_guard, MCP inbound, MCP/UTCP importers
+│   ├── zep-bridge/                # [forbid(unsafe)] 13 sandboxed PC tools (O_NOFOLLOW), pc_guard, MCP inbound, MCP/UTCP importers
 │   ├── zep-llm/                   # [forbid(unsafe)] Direct Gemini/Anthropic/OpenAI/Ollama drivers + local/remote agent
-│   ├── zep-daemon/                # [forbid(unsafe)] Standalone zepd daemon (HTTP/QUIC/WSS/Linux SHM/WAL/Approvals)
-│   ├── zep-cli/                   # [forbid(unsafe)] Unified zep CLI (conformance, daemon, discover, call, chat, tokens)
+│   ├── zep-daemon/                # [forbid(unsafe)] Standalone zepd (hyper 1.x HTTP/QUIC/WSS/SHM, Policy, Audit, Quotas, OIDC)
+│   ├── zep-cli/                   # [forbid(unsafe)] Unified zep CLI (conformance, daemon, doctor, inspect, service, trace, rotate-keys, wrap-mcp)
 │   ├── zep-shm/                   # [audited unsafe] Optional local SHM (Linux memfd/F_SEAL_WRITE, POSIX shm_open, Win)
 │   ├── zep-ffi/                   # [audited unsafe] C11 shared library libzep (Box<[u8]>, catch_unwind, ASAN+UBSAN CI)
 │   └── zep-bench/                 # [audited unsafe] MCP vs. UTCP vs. ZEP benchmark, chaos SIGKILL & security suite
 ├── sdks/
-│   ├── python/                    # Zero-dep Python SDK (ZEP-Canon + ZepNativeWorker + live ZepRemoteClient)
-│   └── typescript/                # Zero-dep TypeScript/Node ESM SDK (ZEP-Canon + binary framing + discovery)
+│   ├── python/                    # Zero-dep Python SDK (ZEP-Canon + @zep_tool + ZepNativeWorker + live ZepRemoteClient)
+│   └── typescript/                # Zero-dep TypeScript/Node ESM SDK (ZEP-Canon + defineZepTool + binary framing + discovery)
 └── docs/
     ├── ARCHITECTURE.md            # Deep crate dependency graph, trust lifecycle & OS-independence map
     ├── CLI_AND_DAEMON_GUIDE.md    # Complete CLI/daemon flags, remote workflows & Cloudflare Tunnel guide

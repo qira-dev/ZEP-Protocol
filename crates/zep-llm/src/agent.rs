@@ -231,9 +231,9 @@ impl<D: LlmDriver> ZepAgentLoop<D> {
         );
 
         let system_prompt = if used_progressive_mode {
-            "You are connected directly to a native ZEP v5.0 worker (zero MCP). Use zep_search to discover capabilities and BLAKE3 pins, zep_inspect to read schemas, and zep_run_dag to execute 1 or more steps in one round-trip."
+            "You are connected directly to a native ZEP v6.0 worker (zero MCP). Use zep_search to discover capabilities and BLAKE3 pins, zep_inspect to read schemas, and zep_run_dag to execute 1 or more steps in one round-trip."
         } else {
-            "You are connected directly to a native ZEP v5.0 worker (zero MCP). Call the projected ZEP capabilities directly."
+            "You are connected directly to a native ZEP v6.0 worker (zero MCP). Call the projected ZEP capabilities directly."
         };
 
         let mut messages = vec![format_user_message(provider, user_prompt)];

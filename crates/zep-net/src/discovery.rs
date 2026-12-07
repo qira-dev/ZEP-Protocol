@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Standard ZEP v5.0 Service Discovery & Zero-Trust Federation:
+//! Standard ZEP v6.0 Service Discovery & Zero-Trust Federation:
 //! - Remote discovery via `GET /.well-known/zep.json` ([`ZepDiscoveryManifest`]).
 //! - Local zero-config auto-discovery via `$XDG_RUNTIME_DIR/zep/services.d/*.json`
 //!   ([`LocalServiceDescriptor`]).

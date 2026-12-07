@@ -2,7 +2,7 @@
 
 //! Production Multi-Transport ZEP Daemon (`zepd`).
 //!
-//! Serves native ZEP v5.0 simultaneously across:
+//! Serves native ZEP v6.0 simultaneously across:
 //! - `zep+quic://` (TLS 1.3 + optional 0-RTT with mandatory Noise_IK anti-replay strike register)
 //! - `zep+wss://` (TLS 1.3 Binary WebSocket — Cloudflare Tunnel / HTTP reverse-proxy ready)
 //! - `zep+shm://` (Linux sealed `memfd` rings over `0600` Unix domain socket with `SO_PEERCRED`)

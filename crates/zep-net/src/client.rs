@@ -1088,7 +1088,7 @@ mod tests {
 
         let root_auth = AuthorityKeypair::generate();
         let mut manifest = ZepDiscoveryManifest {
-            zep_version: "5.0.0".into(),
+            zep_version: "6.0.0".into(),
             wire_version: 1,
             codecs: vec!["zep-canon".into()],
             server_id: "https-test-zepd".into(),

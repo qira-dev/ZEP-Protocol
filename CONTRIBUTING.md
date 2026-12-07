@@ -1,4 +1,4 @@
-# Contributing to ZEP Protocol (`v5.0.0`)
+# Contributing to ZEP Protocol (`v6.0.0`)
 
 Contributions are welcome across wire framing, cryptography, transport bindings, direct LLM drivers, polyglot SDKs, conformance vectors, and benchmarks.
 

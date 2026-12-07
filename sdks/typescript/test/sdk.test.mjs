@@ -247,7 +247,7 @@ test("discoverWellKnown and exchangeToken HTTP helpers", async () => {
   const server = http.createServer((req, res) => {
     if (req.url === "/.well-known/zep.json") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ zep_version: "5.0.0", service_name: "test-zepd" }));
+      res.end(JSON.stringify({ zep_version: "6.0.0", service_name: "test-zepd" }));
       return;
     }
     if (req.url === "/zep/token" && req.method === "POST") {
@@ -269,7 +269,7 @@ test("discoverWellKnown and exchangeToken HTTP helpers", async () => {
   const { port } = server.address();
   try {
     const manifest = await discoverWellKnown(`http://127.0.0.1:${port}`);
-    assert.equal(manifest.zep_version, "5.0.0");
+    assert.equal(manifest.zep_version, "6.0.0");
     assert.equal(manifest.service_name, "test-zepd");
 
     const tok = await exchangeToken(`http://127.0.0.1:${port}`, {

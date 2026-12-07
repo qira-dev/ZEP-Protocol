@@ -517,7 +517,7 @@ mod tests {
     fn discovery_manifest_and_local_registry_roundtrip() {
         let root_auth = AuthorityKeypair::generate();
         let mut manifest = ZepDiscoveryManifest {
-            zep_version: "5.0.0".into(),
+            zep_version: "6.0.0".into(),
             wire_version: 1,
             codecs: vec!["zep-canon".into(), "rkyv".into()],
             server_id: "pc-control.local".into(),
@@ -564,7 +564,7 @@ mod tests {
         let desc = LocalServiceDescriptor {
             name: "pc-control".into(),
             pid: std::process::id(),
-            zep_version: "5.0.0".into(),
+            zep_version: "6.0.0".into(),
             transports: manifest.transports.clone(),
             http_discovery_url: Some("http://127.0.0.1:8820/.well-known/zep.json".into()),
             noise_static_pubkey: manifest.noise_static_pubkey.clone(),

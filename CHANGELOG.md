@@ -2,9 +2,9 @@
 
 All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in this file.
 
-## [Unreleased]
+## [6.0.0] — 2026-12-08
 
-### Phase 2 (`v4.1.0`) hardening
+### Phase 2–4 Hardening, Enterprise Operations, 3-OS Sandboxing & Post-Quantum Readiness
 - **Fallible `ZEP-Canon` strings (`q03`):** `PROGRESS`, `SUBSCRIBE`, `EVENT`, `APPROVAL_REQ`, `CAP_INDEX`, and `ERROR` encoders now reject strings above 65,535 UTF-8 bytes instead of silently truncating (which could alter a resource URI or split a codepoint). Rust exposes `try_encode_canon`/`try_encode`; Python raises `ZepWireError(PAYLOAD_TOO_LARGE)`; TypeScript throws `RangeError`. Golden vectors and the 65,535-byte boundary are covered in all three languages.
 - **Priority scheduler aging:** `PriorityScheduler` keeps `Control` (`CANCEL`/`CLOSE`/`HEARTBEAT`) strictly preemptive and promotes any `Interactive`/`ToolCall`/`BulkStream` frame that has waited `SCHEDULER_AGING_TICKS` (256) enqueue ticks, so data lanes cannot starve one another while control latency stays bounded.
 - **Crash-recovery re-auth:** `SessionFsm` now requires a fresh `AUTH` in `Recovering`; `RESUME` is rejected until re-authentication succeeds.

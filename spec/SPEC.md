@@ -1,6 +1,6 @@
-# ZEP — Zero-copy Execution Protocol Specification (v5.0.0)
+# ZEP — Zero-copy Execution Protocol Specification (v6.0.0)
 
-**Status:** Release Standard (`v5.0.0`)  
+**Status:** Release Standard (`v6.0.0`)  
 **Wire Version:** `0x01` (forward-compatible wire framing; adds `ZPOP` Proof-of-Possession `AUTH`, `ZEP-APPROVAL-V2` session-bound Ed25519 approvals, `flags::TYPED_RESULT (0x80)`, `TlvExtension`, `NoiseIkStrikeRegister` 0-RTT anti-replay, and Ed25519-signed `/.well-known/zep.json` manifests)  
 **Transport Independence:** Normative over any ordered, message- or byte-stream transport (`zep+quic://`, `zep+wss://`, `zep+shm://`, or custom bindings).  
 **Golden Binary Test Vectors:** `spec/vectors/*.bin` (normative byte-for-byte fixtures verified by Rust, Python, TypeScript/Node.js, and C11).
@@ -208,7 +208,7 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 
 ---
 
-## 6. Protocol Extensions, Operations & Post-Quantum Readiness (`v5.0.0`)
+## 6. Protocol Extensions, Operations & Post-Quantum Readiness (`v6.0.0`)
 
 ### 6.1 `HELLO` Capability Negotiation & Critical TLV Rules
 - `HelloCapabilitiesPayload` (`ZEP-Canon`) negotiates protocol version, capability bitmask (`ZSTD`, `EXEC_DAG`, `PUBSUB`, `APPROVAL_V2`, `PQ_HYBRID`, `SHM_SLAB`), and ordered `CipherSuite` preference (`NoiseIk25519ChaChaPolyBlake3`, `NoiseXx25519ChaChaPolyBlake3`, `HybridX25519MlKem768ChaChaPolyBlake3`).

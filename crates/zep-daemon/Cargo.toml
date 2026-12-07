@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Standalone ZEP v5.0 daemon (zepd) serving signed /.well-known/zep.json, QUIC TLS 1.3, WSS, Linux SHM, WAL resume, and ZEP-APPROVAL-V2"
+description = "Standalone ZEP v6.0 daemon (zepd) serving signed /.well-known/zep.json, QUIC TLS 1.3, WSS, Linux SHM, WAL resume, and ZEP-APPROVAL-V2"
 
 [[bin]]
 name = "zepd"

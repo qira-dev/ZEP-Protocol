@@ -257,7 +257,8 @@ mod tests {
         assert!(reader.as_mut_slice().is_err());
 
         // Oversize attach must be rejected via fstat before mmap (anti-SIGBUS).
-        let oversize = PosixShmSegment::attach_readonly(&name, 8192);
+        // Use 256 KiB so it exceeds Darwin/ARM64 16 KiB (and even 64 KiB) kernel page rounding.
+        let oversize = PosixShmSegment::attach_readonly(&name, 256 * 1024);
         assert!(oversize.is_err());
 
         drop(reader);

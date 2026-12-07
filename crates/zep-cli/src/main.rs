@@ -38,6 +38,9 @@ fn print_usage() {
                       [--shm <sock>] [--wal-dir <dir>] [--approval-caps 6,7,8] [--owner-approval-pubkey <hex>]\n\
                       [--enable-0rtt] [--allow-remote-token-exchange] [--write-cert <der>] [--no-local-reg]\n\
            zep discover [--local] [--url <http://...|https://...>] [--cert <der>]\n\
+           zep doctor\n\
+           zep inspect [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
+                       [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep call <capability> [arg] [--root <dir>] [--url <http://...|https://...>] [--grant <secret>]\n\
                     [--cert <der>] [--transport <quic|wss|shm>]\n\
            zep chat --provider <gemini|anthropic|openai|ollama> --model <name> --prompt <text>\n\
@@ -457,6 +460,206 @@ async fn cmd_discover(args: &[String]) -> Result<(), String> {
         println!("  Root PK  : {}..", &manifest.root_authority_pubkey[..16]);
         for t in &manifest.transports {
             println!("  Transport: {} (0rtt={})", t.uri, t.zero_rtt);
+        }
+    }
+    Ok(())
+}
+
+async fn probe_tcp(authority: &str, default_port: u16) -> bool {
+    let host = authority.split('/').next().unwrap_or(authority);
+    let addr = if host.contains(':') || host.starts_with('[') {
+        host.to_owned()
+    } else {
+        format!("{host}:{default_port}")
+    };
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::net::TcpStream::connect(&addr)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+async fn cmd_doctor(_args: &[String]) -> Result<(), String> {
+    let mut failures = 0usize;
+    println!("zep doctor — v{}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  [PASS] host os={} arch={} pid={}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::process::id()
+    );
+
+    let dir = default_services_dir();
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            println!("  [FAIL] registry {} is a symlink", dir.display());
+            failures += 1;
+        }
+        Ok(meta) if !meta.is_dir() => {
+            println!("  [FAIL] registry {} is not a directory", dir.display());
+            failures += 1;
+        }
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    println!(
+                        "  [FAIL] registry {} mode {mode:o} is group/world accessible (expected 0700)",
+                        dir.display()
+                    );
+                    failures += 1;
+                } else {
+                    println!("  [PASS] registry {} mode {mode:o}", dir.display());
+                }
+            }
+            #[cfg(not(unix))]
+            println!("  [PASS] registry {}", dir.display());
+
+            match discover_local_services(&dir) {
+                Ok(svcs) => {
+                    println!("  [PASS] {} live local service(s)", svcs.len());
+                    for s in svcs {
+                        println!(
+                            "         • {} (pid={}, v={}, transports={})",
+                            s.name,
+                            s.pid,
+                            s.zep_version,
+                            s.transports.len()
+                        );
+                        for t in &s.transports {
+                            let (authority, port) =
+                                if let Some(a) = t.uri.strip_prefix("zep+quic://") {
+                                    (a, 4433)
+                                } else if let Some(a) = t.uri.strip_prefix("zep+wss://") {
+                                    (a, 8443)
+                                } else if let Some(a) = t.uri.strip_prefix("zep+shm://") {
+                                    (a, 0)
+                                } else {
+                                    continue;
+                                };
+                            if port == 0 {
+                                let ok = std::path::Path::new(authority).exists();
+                                println!(
+                                    "         {} {}",
+                                    if ok { "[PASS]" } else { "[WARN]" },
+                                    t.uri
+                                );
+                            } else if probe_tcp(authority, port).await {
+                                println!("         [PASS] {} reachable", t.uri);
+                            } else {
+                                println!("         [WARN] {} not reachable", t.uri);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("  [FAIL] local discovery: {e}");
+                    failures += 1;
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!(
+                "  [WARN] registry {} not created yet (no local daemon has run)",
+                dir.display()
+            );
+        }
+        Err(e) => {
+            println!("  [FAIL] registry {}: {e}", dir.display());
+            failures += 1;
+        }
+    }
+
+    if failures > 0 {
+        Err(format!("{failures} doctor check(s) failed"))
+    } else {
+        println!("  RESULT: healthy");
+        Ok(())
+    }
+}
+
+async fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let mut root = env::current_dir()
+        .map_err(|e| e.to_string())?
+        .to_string_lossy()
+        .into_owned();
+    let mut url: Option<String> = None;
+    let mut grant: Option<String> = None;
+    let mut cert_path: Option<String> = None;
+    let mut transport: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" if i + 1 < args.len() => {
+                root = args[i + 1].clone();
+                i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--grant" if i + 1 < args.len() => {
+                grant = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cert" if i + 1 < args.len() => {
+                cert_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--transport" if i + 1 < args.len() => {
+                transport = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if let Some(remote_url) = url {
+        let cert = load_optional_cert(cert_path.as_deref())?;
+        let mut client = connect_remote_zep_client(
+            &remote_url,
+            grant.as_deref(),
+            cert.as_deref(),
+            transport.as_deref(),
+            (1..=14).collect(),
+        )
+        .await?;
+        let idx = client
+            .cap_index()
+            .await
+            .map_err(|e| format!("remote CAP_INDEX failed: {e}"))?;
+        println!("Remote {}: {} capabilities", remote_url, idx.entries.len());
+        for e in &idx.entries {
+            println!(
+                "  cap_id={:<3} {:<28} tags={:<24} blake3={}",
+                e.cap_id,
+                e.name,
+                e.tags,
+                &hex_encode(&e.schema_blake3)[..16]
+            );
+        }
+        let _ = client.close().await;
+    } else {
+        let worker = PcNativeWorker::new(&root);
+        let idx = worker.registry().index_payload();
+        println!(
+            "Local {}: {} capabilities",
+            worker.allowed_root().display(),
+            idx.entries.len()
+        );
+        for e in &idx.entries {
+            println!(
+                "  cap_id={:<3} {:<28} tags={:<24} blake3={}",
+                e.cap_id,
+                e.name,
+                e.tags,
+                &hex_encode(&e.schema_blake3)[..16]
+            );
         }
     }
     Ok(())
@@ -1088,6 +1291,8 @@ async fn main() {
         "bench" => cmd_bench(&args[2..]),
         "daemon" => cmd_daemon(&args[2..]).await,
         "discover" => cmd_discover(&args[2..]).await,
+        "doctor" => cmd_doctor(&args[2..]).await,
+        "inspect" => cmd_inspect(&args[2..]).await,
         "call" => cmd_call(&args[2..]).await,
         "chat" => cmd_chat(&args[2..]).await,
         "mcp-bridge" => cmd_mcp_bridge(&args[2..]),

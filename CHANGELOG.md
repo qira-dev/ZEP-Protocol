@@ -14,6 +14,7 @@ All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in 
 - **`pc_grep` DoS bounds:** regex compilation is capped (`size_limit`/`dfa_size_limit` 10 MiB) and traversal carries a 64 MiB scan budget in addition to the 100-match, depth-12, 2 MiB-per-file caps.
 - **macOS APFS NFC normalization:** `normalize_safe_path` normalizes user-supplied paths to NFC on macOS so canonically-equivalent spellings cannot dodge `path_prefixes` authorization.
 - **Supply chain & advisories:** every GitHub Actions `uses:` is pinned to a full commit SHA; a RustSec `audit-check` job now gates CI; `serde_json` bumped to `1.0.157` to clear RUSTSEC-2026-0649/0650.
+- **CLI diagnostics:** added `zep doctor` (registry permissions/symlink checks, live-service and transport reachability probes) and `zep inspect` (local or remote capability index with schema pins).
 
 ## [5.0.0] — 2026-12-07
 

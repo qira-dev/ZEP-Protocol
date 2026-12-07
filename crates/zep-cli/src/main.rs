@@ -259,6 +259,8 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let mut shm_socket_path: Option<PathBuf> = None;
     let mut wal_dir: Option<PathBuf> = None;
     let mut keystore_path: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut audit_log_path: Option<PathBuf> = None;
     let mut write_cert_path: Option<PathBuf> = None;
 
     let (grant, ephemeral_grant) = match env::var("ZEP_OWNER_GRANT") {
@@ -330,6 +332,14 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
                 keystore_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--policy" if i + 1 < args.len() => {
+                policy_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--audit-log" if i + 1 < args.len() => {
+                audit_log_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--write-cert" if i + 1 < args.len() => {
                 write_cert_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -370,6 +380,9 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         shm_socket_path,
         wal_dir,
         keystore_path,
+        policy_path,
+        audit_log_path,
+        quota_limits: None,
     };
 
     let daemon = RunningDaemon::start(cfg)

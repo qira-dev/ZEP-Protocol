@@ -13,6 +13,16 @@ const PREV_TOKEN: &[u8] = b"$PREV";
 
 type DedupKey = (u128, [u8; 32]);
 
+/// Structured partial-failure report returned by [`DagRunner::execute_detailed`] when a step
+/// fails mid-pipeline, preserving the exact failing step index and all prior completed outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DagPartialFailure {
+    pub failed_step_index: usize,
+    pub error_code: ErrorCode,
+    pub message: String,
+    pub completed_outputs: Vec<Vec<u8>>,
+}
+
 /// Bounded server-side `EXEC_DAG` pipeline runner with:
 /// - BLAKE3 schema-hash pin verification per step
 /// - `$PREV` output-to-input piping across steps in 1 round-trip (with expansion cap)
@@ -74,9 +84,26 @@ impl DagRunner {
         &mut self,
         dag: &ExecDagRequest,
         registry: &CapRegistry,
+        gate: G,
+        exec_step: F,
+    ) -> Result<ResultPayload, (ErrorCode, String)>
+    where
+        G: FnMut(usize, u32, &[u8]) -> Result<(), (ErrorCode, String)>,
+        F: FnMut(u32, &[u8]) -> Result<Vec<u8>, String>,
+    {
+        self.execute_detailed(dag, registry, gate, exec_step)
+            .map_err(|f| (f.error_code, f.message))
+    }
+
+    /// Executes a DAG and returns a structured [`DagPartialFailure`] carrying `failed_step_index`
+    /// and all `completed_outputs` if any step fails mid-pipeline.
+    pub fn execute_detailed<G, F>(
+        &mut self,
+        dag: &ExecDagRequest,
+        registry: &CapRegistry,
         mut gate: G,
         mut exec_step: F,
-    ) -> Result<ResultPayload, (ErrorCode, String)>
+    ) -> Result<ResultPayload, DagPartialFailure>
     where
         G: FnMut(usize, u32, &[u8]) -> Result<(), (ErrorCode, String)>,
         F: FnMut(u32, &[u8]) -> Result<Vec<u8>, String>,
@@ -84,17 +111,24 @@ impl DagRunner {
         // Always validate step count & schema pins BEFORE checking dedup_cache so a drifted
         // pin or malformed retry can never bypass verification via a cached response.
         if dag.steps.is_empty() || dag.steps.len() > MAX_DAG_STEPS {
-            return Err((
-                ErrorCode::DecodeError,
-                format!(
+            return Err(DagPartialFailure {
+                failed_step_index: 0,
+                error_code: ErrorCode::DecodeError,
+                message: format!(
                     "dag step count {} out of bounds (1..={MAX_DAG_STEPS})",
                     dag.steps.len()
                 ),
-            ));
+                completed_outputs: Vec::new(),
+            });
         }
         for (idx, step) in dag.steps.iter().enumerate() {
             if let Err(code) = registry.verify_pin(step.cap_id, &step.schema_blake3) {
-                return Err((code, format!("step {idx} schema pin mismatch")));
+                return Err(DagPartialFailure {
+                    failed_step_index: idx,
+                    error_code: code,
+                    message: format!("step {idx} schema pin mismatch"),
+                    completed_outputs: Vec::new(),
+                });
             }
         }
 
@@ -110,27 +144,46 @@ impl DagRunner {
 
         let mut combined = Vec::new();
         let mut prev_out: Vec<u8> = Vec::new();
+        let mut completed_outputs: Vec<Vec<u8>> = Vec::new();
 
         for (idx, step) in dag.steps.iter().enumerate() {
-            let resolved_arg = substitute_prev(&step.arg, &prev_out, MAX_RESOLVED_ARG_BYTES)?;
-            gate(idx, step.cap_id, &resolved_arg)?;
-            let out = exec_step(step.cap_id, &resolved_arg)
-                .map_err(|msg| (ErrorCode::ExecFailed, format!("step {idx} failed: {msg}")))?;
+            let resolved_arg = substitute_prev(&step.arg, &prev_out, MAX_RESOLVED_ARG_BYTES)
+                .map_err(|(code, msg)| DagPartialFailure {
+                    failed_step_index: idx,
+                    error_code: code,
+                    message: msg,
+                    completed_outputs: completed_outputs.clone(),
+                })?;
+            gate(idx, step.cap_id, &resolved_arg).map_err(|(code, msg)| DagPartialFailure {
+                failed_step_index: idx,
+                error_code: code,
+                message: msg,
+                completed_outputs: completed_outputs.clone(),
+            })?;
+            let out = exec_step(step.cap_id, &resolved_arg).map_err(|msg| DagPartialFailure {
+                failed_step_index: idx,
+                error_code: ErrorCode::ExecFailed,
+                message: format!("step {idx} failed: {msg}"),
+                completed_outputs: completed_outputs.clone(),
+            })?;
 
-            let out_len_u32 = u32::try_from(out.len()).map_err(|_| {
-                (
-                    ErrorCode::PayloadTooLarge,
-                    "dag step output exceeds u32::MAX".to_owned(),
-                )
+            let out_len_u32 = u32::try_from(out.len()).map_err(|_| DagPartialFailure {
+                failed_step_index: idx,
+                error_code: ErrorCode::PayloadTooLarge,
+                message: "dag step output exceeds u32::MAX".to_owned(),
+                completed_outputs: completed_outputs.clone(),
             })?;
             if combined.len().saturating_add(4 + out.len()) > self.max_output_bytes {
-                return Err((
-                    ErrorCode::PayloadTooLarge,
-                    format!("dag output exceeded {} bytes", self.max_output_bytes),
-                ));
+                return Err(DagPartialFailure {
+                    failed_step_index: idx,
+                    error_code: ErrorCode::PayloadTooLarge,
+                    message: format!("dag output exceeded {} bytes", self.max_output_bytes),
+                    completed_outputs: completed_outputs.clone(),
+                });
             }
             combined.extend_from_slice(&out_len_u32.to_le_bytes());
             combined.extend_from_slice(&out);
+            completed_outputs.push(out.clone());
             prev_out = out;
         }
 
@@ -360,5 +413,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(seen_resolved, b"RUN:secret");
+    }
+
+    #[test]
+    fn execute_detailed_returns_partial_failure_with_completed_outputs() {
+        let mut reg = CapRegistry::new();
+        let h1 = reg.register(1, "ok", "test", b"s1".to_vec());
+        let h2 = reg.register(2, "fail", "test", b"s2".to_vec());
+        let mut runner = DagRunner::default();
+        let dag = ExecDagRequest {
+            idempotency_key: 0,
+            steps: vec![
+                DagStep {
+                    cap_id: 1,
+                    schema_blake3: h1,
+                    arg: b"first".to_vec(),
+                },
+                DagStep {
+                    cap_id: 2,
+                    schema_blake3: h2,
+                    arg: b"$PREV".to_vec(),
+                },
+            ],
+        };
+        let err = runner
+            .execute_detailed(
+                &dag,
+                &reg,
+                |_, _, _| Ok(()),
+                |cid, arg| match cid {
+                    1 => Ok(arg.to_vec()),
+                    _ => Err("boom".into()),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.failed_step_index, 1);
+        assert_eq!(err.error_code, ErrorCode::ExecFailed);
+        assert_eq!(err.completed_outputs, vec![b"first".to_vec()]);
     }
 }

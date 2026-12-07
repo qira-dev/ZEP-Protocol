@@ -7,7 +7,7 @@ pub mod pubsub;
 pub mod stream;
 pub mod wal;
 
-pub use dag::{DagRunner, DEFAULT_MAX_DAG_OUTPUT_BYTES, MAX_DAG_STEPS};
+pub use dag::{DagPartialFailure, DagRunner, DEFAULT_MAX_DAG_OUTPUT_BYTES, MAX_DAG_STEPS};
 pub use flow::{FlowController, PriorityScheduler, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW};
 pub use ops::{
     AuditLogger, AuditRecord, BreakerState, CircuitBreaker, TenantQuotaLimits, TenantQuotaTracker,

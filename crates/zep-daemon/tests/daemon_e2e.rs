@@ -1137,3 +1137,89 @@ async fn audit_regression_refuses_non_loopback_http_without_explicit_config() {
         ),
     }
 }
+
+#[tokio::test]
+async fn zepd_enforces_local_policy_and_writes_hash_chained_audit_log() {
+    let root = TmpDir::new("policy_audit");
+    let policy_file = root.0.join("policy.zep");
+    let audit_file = root.0.join("audit.jsonl");
+    fs::write(
+        &policy_file,
+        "default deny\nrule allow_ping allow subject=* cap=1\nrule deny_list deny subject=* cap=2\n",
+    )
+    .unwrap();
+
+    let mut cfg = DaemonConfig::local_ephemeral(root.0.clone(), "policy-audit-secret");
+    cfg.services_dir = None;
+    cfg.policy_path = Some(policy_file);
+    cfg.audit_log_path = Some(audit_file.clone());
+    let daemon = RunningDaemon::start(cfg).await.unwrap();
+
+    let holder = AuthorityKeypair::generate();
+    let tok_resp = zep_net::exchange_token_http(
+        &format!("http://{}", daemon.http_addr),
+        &TokenExchangeRequest {
+            grant_type: "owner_grant".into(),
+            credential: "policy-audit-secret".into(),
+            subject_pubkey_hex: hex_encode(&holder.public_bytes()),
+            requested_caps: vec![zep_bridge::CAP_PING, CAP_PC_LIST],
+            requested_prefixes: vec![],
+            ttl_secs: Some(300),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let tok = decode_hex_vec(&tok_resp.token_hex).unwrap();
+    let mut cli = zep_net::ZepClient::connect_uri(
+        &format!("zep+quic://{}", daemon.quic_addr),
+        daemon.noise_pubkey,
+        &holder,
+        &tok,
+        Some(&daemon.cert.cert_der),
+    )
+    .await
+    .unwrap();
+
+    let idx = cli.cap_index().await.unwrap();
+    let ping_pin = idx
+        .entries
+        .iter()
+        .find(|e| e.cap_id == zep_bridge::CAP_PING)
+        .unwrap()
+        .schema_blake3;
+    let list_pin = idx
+        .entries
+        .iter()
+        .find(|e| e.cap_id == CAP_PC_LIST)
+        .unwrap()
+        .schema_blake3;
+
+    // 1. Policy allows ping (cap 1)
+    let res = cli
+        .exec(zep_bridge::CAP_PING, ping_pin, Vec::new(), 0)
+        .await
+        .unwrap();
+    assert_eq!(res.body, b"pong");
+
+    // 2. Policy explicitly denies pc_list (cap 2) -> ScopeDenied(17)
+    let err = cli
+        .exec(CAP_PC_LIST, list_pin, b".".to_vec(), 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, zep_net::NetError::Wire(ErrorCode::ScopeDenied)),
+        "expected ScopeDenied from local policy, got {err:?}"
+    );
+    cli.close().await.unwrap();
+    daemon.shutdown().await;
+
+    // 3. Verify structured JSONL audit log recorded both decisions with entry_hash
+    let log_text = fs::read_to_string(&audit_file).unwrap();
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 audit records, got:\n{log_text}");
+    assert!(lines[0].contains("\"decision\":\"allow_ok\""));
+    assert!(lines[1].contains("\"decision\":\"deny\""));
+    assert!(lines[0].contains("\"entry_hash\":\""));
+    assert!(lines[1].contains("\"prev_hash\":\""));
+}

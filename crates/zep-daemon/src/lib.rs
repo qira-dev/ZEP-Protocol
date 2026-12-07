@@ -32,7 +32,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use zep_bridge::PcNativeWorker;
-use zep_core::{DagRunner, FlowController, JobWal, SessionFsm, SubscriptionBroker, MAX_DAG_STEPS};
+use zep_core::{
+    AuditLogger, CircuitBreaker, DagRunner, FlowController, JobWal, SessionFsm, StreamTable,
+    SubscriptionBroker, TenantQuotaLimits, TenantQuotaTracker, MAX_DAG_STEPS,
+};
 use zep_net::{
     decode_hex32, default_services_dir, generate_self_signed_localhost, hex_encode,
     write_local_descriptor, AuthDiscovery, LocalServiceDescriptor, NetError, NoiseIkStrikeRegister,
@@ -41,8 +44,8 @@ use zep_net::{
 };
 use zep_sec::{
     is_safe_path_within, random_u64, verify_approval_bound, verify_auth_with_pop_any,
-    AuthorityKeypair, CapabilityScope, CapabilityToken, NoiseHandshake, RateLimiter, StaticKeypair,
-    VerifiedCapability,
+    AuthorityKeypair, CapabilityScope, CapabilityToken, NoiseHandshake, PolicyDecision,
+    PolicyEngine, PolicyRequest, RateLimiter, StaticKeypair, VerifiedCapability,
 };
 use zep_wire::{
     flags, schema_hash, ApprovalReqPayload, ApprovalRespPayload, CapIndexPayload, DagStep,
@@ -88,6 +91,12 @@ pub struct DaemonConfig {
     /// Optional dual-key rotation keyring (`ZEP-KEYRING-V1`). When set, the daemon loads the
     /// active key for minting and trusts the active + previous key for token verification.
     pub keystore_path: Option<PathBuf>,
+    /// Optional local declarative `ZEP-POLICY-V1` Policy-as-Code file (`--policy`).
+    pub policy_path: Option<PathBuf>,
+    /// Optional append-only BLAKE3 hash-chained JSONL audit log path (`--audit-log`).
+    pub audit_log_path: Option<PathBuf>,
+    /// Optional per-`subject_pubkey` multi-tenant resource quotas.
+    pub quota_limits: Option<TenantQuotaLimits>,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -111,6 +120,9 @@ impl std::fmt::Debug for DaemonConfig {
             .field("shm_socket_path", &self.shm_socket_path)
             .field("wal_dir", &self.wal_dir)
             .field("keystore_path", &self.keystore_path)
+            .field("policy_path", &self.policy_path)
+            .field("audit_log_path", &self.audit_log_path)
+            .field("quota_limits", &self.quota_limits)
             .finish()
     }
 }
@@ -134,6 +146,9 @@ impl DaemonConfig {
             shm_socket_path: None,
             wal_dir: None,
             keystore_path: None,
+            policy_path: None,
+            audit_log_path: None,
+            quota_limits: None,
         }
     }
 }
@@ -193,6 +208,11 @@ struct DaemonState {
     strike_register: NoiseIkStrikeRegister,
     token_fails: Mutex<TokenFailLimiter>,
     wal: Option<Mutex<WalState>>,
+    policy: Option<PolicyEngine>,
+    audit: Mutex<AuditLogger>,
+    audit_log_path: Option<PathBuf>,
+    circuit_breaker: Mutex<CircuitBreaker>,
+    quotas: Mutex<TenantQuotaTracker>,
     conn_sem: Arc<Semaphore>,
 }
 
@@ -336,6 +356,21 @@ impl RunningDaemon {
             None
         };
 
+        let policy = match &cfg.policy_path {
+            Some(p) => {
+                let raw = fs::read_to_string(p).map_err(NetError::Io)?;
+                let eng = PolicyEngine::parse_dsl(&raw)
+                    .map_err(|e| NetError::Transport(format!("invalid --policy file: {e}")))?;
+                Some(eng)
+            }
+            None => None,
+        };
+        let quota_limits = cfg.quota_limits.unwrap_or(TenantQuotaLimits {
+            max_concurrent_conns: 64,
+            max_active_jobs: 16,
+            max_calls_per_minute: 10_000,
+        });
+
         let owner_grant_hash = *blake3::hash(cfg.owner_grant_secret.as_bytes()).as_bytes();
         let state = Arc::new(DaemonState {
             worker,
@@ -351,6 +386,11 @@ impl RunningDaemon {
             strike_register: NoiseIkStrikeRegister::default(),
             token_fails: Mutex::new(TokenFailLimiter::new()),
             wal,
+            policy,
+            audit: Mutex::new(AuditLogger::default()),
+            audit_log_path: cfg.audit_log_path,
+            circuit_breaker: Mutex::new(CircuitBreaker::new(8, Duration::from_secs(5))),
+            quotas: Mutex::new(TenantQuotaTracker::new(quota_limits)),
             conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
         });
 
@@ -945,13 +985,46 @@ impl PendingApproval {
     }
 }
 
+fn emit_audit(
+    state: &DaemonState,
+    session_id: u64,
+    subject_pubkey: &[u8; 32],
+    cap_id: u32,
+    arg: &[u8],
+    decision: &str,
+    latency_us: u64,
+) {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let subj_hex = hex_encode(subject_pubkey);
+    let arg_hex = hex_encode(&schema_hash(arg));
+    let trace_id = format!("zep-{session_id:016x}-{ts_ms:012x}");
+    let rec = {
+        let mut guard = state.audit.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record(
+            ts_ms, &trace_id, session_id, &subj_hex, cap_id, &arg_hex, decision, latency_us,
+        )
+    };
+    if let Some(ref path) = state.audit_log_path {
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{}", AuditLogger::format_jsonl(&rec));
+        }
+    }
+}
+
+/// Enforces token scopes, per-session rate limit, per-tenant quota, circuit breaker, and
+/// declarative local Policy-as-Code (`--policy`). Returns `Ok(true)` when policy requires
+/// human approval, `Ok(false)` when directly allowed.
 fn authorize_cap_and_constraints(
     state: &DaemonState,
     vc: &VerifiedCapability,
     rate_limiter: &mut RateLimiter,
     cap_id: u32,
     arg: &[u8],
-) -> Result<(), (ErrorCode, String)> {
+) -> Result<bool, (ErrorCode, String)> {
     let info = state
         .worker
         .inspect_exec_constraints(cap_id, arg)
@@ -966,7 +1039,41 @@ fn authorize_cap_and_constraints(
     rate_limiter
         .check_and_record()
         .map_err(|e| (e.to_wire_code(), e.to_string()))?;
-    Ok(())
+    {
+        let mut quotas = state.quotas.lock().unwrap_or_else(|e| e.into_inner());
+        quotas
+            .record_call(vc.subject_pubkey)
+            .map_err(|c| (c, "tenant call quota exceeded".to_owned()))?;
+    }
+    {
+        let mut cb = state
+            .circuit_breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cb.allow(cap_id).map_err(|c| {
+            (
+                c,
+                format!("capability {cap_id} quarantined by circuit breaker"),
+            )
+        })?;
+    }
+    if let Some(ref policy) = state.policy {
+        let subj_hex = hex_encode(&vc.subject_pubkey);
+        match policy.evaluate(&PolicyRequest {
+            subject_pubkey_hex: &subj_hex,
+            cap_id,
+            target_path: info.target_path.as_deref(),
+        }) {
+            PolicyDecision::Allow => Ok(false),
+            PolicyDecision::RequireApproval => Ok(true),
+            PolicyDecision::Deny => Err((
+                ErrorCode::ScopeDenied,
+                format!("capability {cap_id} denied by local policy"),
+            )),
+        }
+    } else {
+        Ok(false)
+    }
 }
 
 fn append_expanded(
@@ -1086,6 +1193,13 @@ async fn execute_worker_req_async(
     .await
     {
         Ok(body) => {
+            {
+                let mut cb = state
+                    .circuit_breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cb.record_success(req.cap_id);
+            }
             record_wal_completed(&state, wal_owner, req.idempotency_key, req.cap_id, &body);
             let res = ResultPayload { status: 0, body };
             let mut bytes = if use_canon {
@@ -1109,15 +1223,24 @@ async fn execute_worker_req_async(
             }
             (Opcode::Result, bytes, fl)
         }
-        Err(msg) => (
-            Opcode::Error,
-            ErrorPayload {
-                code: ErrorCode::ExecFailed,
-                message: msg,
+        Err(msg) => {
+            {
+                let mut cb = state
+                    .circuit_breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cb.record_failure(req.cap_id);
             }
-            .encode(),
-            flags::END_STREAM,
-        ),
+            (
+                Opcode::Error,
+                ErrorPayload {
+                    code: ErrorCode::ExecFailed,
+                    message: msg,
+                }
+                .encode(),
+                flags::END_STREAM,
+            )
+        }
     }
 }
 
@@ -1157,10 +1280,13 @@ async fn advance_dag_execution(
             .registry()
             .verify_pin(step.cap_id, &step.schema_blake3)
             .map_err(|c| (c, format!("step {idx} schema pin mismatch")))?;
-        authorize_cap_and_constraints(state, vc, rate_limiter, step.cap_id, &resolved_arg)?;
+        let policy_requires_approval =
+            authorize_cap_and_constraints(state, vc, rate_limiter, step.cap_id, &resolved_arg)?;
 
         let already_approved_this_step = idx == start_idx && initial_approved_arg.is_some();
-        if !already_approved_this_step && state.approval_required_caps.contains(&step.cap_id) {
+        if !already_approved_this_step
+            && (policy_requires_approval || state.approval_required_caps.contains(&step.cap_id))
+        {
             let aid = random_u64();
             let areq = ApprovalReqPayload {
                 approval_id: aid,
@@ -1217,13 +1343,16 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
     let mut fsm = SessionFsm::new(transport.epoch());
     let mut _dag_runner = DagRunner::default();
     let mut flow = FlowController::with_defaults();
+    let mut streams = StreamTable::default();
     let mut pubsub = SubscriptionBroker::new();
     let mut exec_cache = ExecDedupCache::new();
     let mut noise: Option<zep_sec::NoiseSession> = None;
     let mut verified_cap: Option<VerifiedCapability> = None;
     let mut rate_limiter: Option<RateLimiter> = None;
-    let mut session_owner = format!("anon_{}", random_u64());
+    let session_id = random_u64();
+    let mut session_owner = format!("anon_{session_id}");
     let mut wal_owner = session_owner.clone();
+    let mut quota_subject: Option<[u8; 32]> = None;
     let mut pending_approval: Option<PendingApproval> = None;
     let mut consumed_approvals: HashSet<u64> = HashSet::new();
 
@@ -1365,6 +1494,22 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 match verify_auth_with_pop_any(&payload, &state.trusted_roots, &hs_hash, now_unix())
                 {
                     Ok(vc) => {
+                        let conn_quota_res = {
+                            let mut quotas = state.quotas.lock().unwrap_or_else(|e| e.into_inner());
+                            quotas.acquire_conn(vc.subject_pubkey)
+                        };
+                        if let Err(code) = conn_quota_res {
+                            send_e2ee_error(
+                                &mut transport,
+                                sess,
+                                0,
+                                code,
+                                "tenant concurrent connection quota exceeded",
+                            )
+                            .await;
+                            break;
+                        }
+                        quota_subject = Some(vc.subject_pubkey);
                         let rps = vc.effective_scope.max_rate_per_sec;
                         rate_limiter = Some(RateLimiter::new(rps));
                         session_owner = format!(
@@ -1471,6 +1616,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 let Some(sess) = noise.as_mut() else { break };
                 pending_approval = None;
                 flow.close_stream(hdr.stream_id);
+                let _ = streams.cancel(hdr.stream_id);
                 let killed = state.worker.kill_owner_jobs(&session_owner);
                 let body = format!("CANCELLED jobs={killed}").into_bytes();
                 let res = ResultPayload { status: 0, body };
@@ -1810,17 +1956,47 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     continue;
                 };
 
-                if let Err((code, msg)) =
-                    authorize_cap_and_constraints(&state, vc, rl, req.cap_id, &req.arg)
-                {
-                    send_e2ee_error(&mut transport, sess, hdr.stream_id, code, msg).await;
-                    continue;
+                let exec_started = Instant::now();
+                if hdr.stream_id != 0 {
+                    let _ = streams.on_recv(hdr.stream_id, (hdr.flags & flags::END_STREAM) != 0);
                 }
+                let policy_requires_approval =
+                    match authorize_cap_and_constraints(&state, vc, rl, req.cap_id, &req.arg) {
+                        Ok(need_approval) => need_approval,
+                        Err((code, msg)) => {
+                            emit_audit(
+                                &state,
+                                session_id,
+                                &vc.subject_pubkey,
+                                req.cap_id,
+                                &req.arg,
+                                "deny",
+                                exec_started.elapsed().as_micros() as u64,
+                            );
+                            if hdr.stream_id != 0 {
+                                let _ = streams.on_send(hdr.stream_id, true);
+                            }
+                            send_e2ee_error(&mut transport, sess, hdr.stream_id, code, msg).await;
+                            continue;
+                        }
+                    };
                 if let Err(code) = state
                     .worker
                     .registry()
                     .verify_pin(req.cap_id, &req.schema_blake3)
                 {
+                    emit_audit(
+                        &state,
+                        session_id,
+                        &vc.subject_pubkey,
+                        req.cap_id,
+                        &req.arg,
+                        "schema_drift",
+                        exec_started.elapsed().as_micros() as u64,
+                    );
+                    if hdr.stream_id != 0 {
+                        let _ = streams.on_send(hdr.stream_id, true);
+                    }
                     send_e2ee_error(
                         &mut transport,
                         sess,
@@ -1836,6 +2012,9 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 let cache_key = if req.idempotency_key != 0 {
                     let k = (req.idempotency_key, req.cap_id, schema_hash(&req.arg));
                     if let Some((op, out_bytes, out_flags)) = exec_cache.get(&k) {
+                        if hdr.stream_id != 0 {
+                            let _ = streams.on_send(hdr.stream_id, true);
+                        }
                         let _ = send_e2ee(
                             &mut transport,
                             sess,
@@ -1853,8 +2032,17 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     None
                 };
 
-                // Cryptographic Human-in-the-Loop Approval Gate when configured for this cap
-                if state.approval_required_caps.contains(&req.cap_id) {
+                // Cryptographic Human-in-the-Loop Approval Gate when configured by cap list or policy
+                if policy_requires_approval || state.approval_required_caps.contains(&req.cap_id) {
+                    emit_audit(
+                        &state,
+                        session_id,
+                        &vc.subject_pubkey,
+                        req.cap_id,
+                        &req.arg,
+                        "approval_required",
+                        exec_started.elapsed().as_micros() as u64,
+                    );
                     let aid = random_u64();
                     let areq = ApprovalReqPayload {
                         approval_id: aid,
@@ -1900,6 +2088,22 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     use_canon,
                 )
                 .await;
+                emit_audit(
+                    &state,
+                    session_id,
+                    &vc.subject_pubkey,
+                    req.cap_id,
+                    &req.arg,
+                    if op == Opcode::Result {
+                        "allow_ok"
+                    } else {
+                        "exec_failed"
+                    },
+                    exec_started.elapsed().as_micros() as u64,
+                );
+                if hdr.stream_id != 0 {
+                    let _ = streams.on_send(hdr.stream_id, true);
+                }
                 if let Some(k) = cache_key {
                     if op == Opcode::Result {
                         exec_cache.insert(k, (op, out_bytes.clone(), out_flags));
@@ -2248,6 +2452,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 }
             }
             Opcode::Close => {
+                let _ = streams.begin_drain();
                 if let Some(sess) = noise.as_mut() {
                     let _ = send_e2ee(
                         &mut transport,
@@ -2276,6 +2481,10 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 }
             }
         }
+    }
+    if let Some(sub) = quota_subject {
+        let mut quotas = state.quotas.lock().unwrap_or_else(|e| e.into_inner());
+        quotas.release_conn(sub);
     }
 
     // Ensure disconnected sessions never orphan background jobs.

@@ -21,6 +21,10 @@ pub fn zstd_decompress(payload: &[u8]) -> Result<Vec<u8>, ErrorCode> {
 
     let mut decoder =
         zstd::stream::read::Decoder::new(payload).map_err(|_| ErrorCode::DecodeError)?;
+    // Cap Zstd decompression window to 16 MiB (2^24) to prevent large-window memory DoS.
+    decoder
+        .window_log_max(24)
+        .map_err(|_| ErrorCode::DecodeError)?;
     let mut out = Vec::new();
     decoder
         .by_ref()

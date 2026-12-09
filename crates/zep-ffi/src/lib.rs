@@ -1,5 +1,5 @@
 //! C-ABI (`libzep`) FFI bindings enabling Python (`ctypes`), TypeScript/Node, Go (`cgo`),
-//! Swift, and C/C++ callers to invoke the native Rust ZEP v6.0 wire engine, hardware CRC32C,
+//! Swift, and C/C++ callers to invoke the native Rust ZEP v7.0.1 wire engine, hardware CRC32C,
 //! BLAKE3 schema pinning, and sandboxed `PcNativeWorker` directly via `ZEP-Canon` binary frames.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -85,6 +85,28 @@ pub extern "C" fn zep_abi_version() -> u32 {
     4
 }
 
+/// Volatile-zeroizes a secret byte buffer before drop (prevents dead-store elimination).
+#[inline]
+fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Validates C pointer + length before constructing a Rust slice (rejects `len > isize::MAX`
+/// and non-zero length with null pointer).
+#[inline]
+unsafe fn checked_slice<'a>(data: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if data.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(data, len) })
+}
+
 /// Generates a CSPRNG Ed25519 keypair into `out_secret32[0..32]` and `out_public32[0..32]`.
 ///
 /// # Safety
@@ -96,12 +118,13 @@ pub unsafe extern "C" fn zep_generate_keypair(out_secret32: *mut u8, out_public3
             return ErrorCode::DecodeError as i32;
         }
         let kp = AuthorityKeypair::generate();
-        let sec = kp.to_secret_bytes();
+        let mut sec = kp.to_secret_bytes();
         let pubk = kp.public_bytes();
         unsafe {
             ptr::copy_nonoverlapping(sec.as_ptr(), out_secret32, 32);
             ptr::copy_nonoverlapping(pubk.as_ptr(), out_public32, 32);
         }
+        wipe_bytes(&mut sec);
         0
     }))
     .unwrap_or(ErrorCode::ExecFailed as i32)
@@ -115,13 +138,11 @@ pub unsafe extern "C" fn zep_generate_keypair(out_secret32: *mut u8, out_public3
 #[no_mangle]
 pub unsafe extern "C" fn zep_blake3_hash(data: *const u8, len: usize, out32: *mut u8) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if out32.is_null() || (len > 0 && data.is_null()) {
+        if out32.is_null() {
             return ErrorCode::DecodeError as i32;
         }
-        let slice = if len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(data, len) }
+        let Some(slice) = (unsafe { checked_slice(data, len) }) else {
+            return ErrorCode::DecodeError as i32;
         };
         let h = schema_hash(slice);
         unsafe {
@@ -449,11 +470,18 @@ pub unsafe extern "C" fn zep_client_connect(
             ptr::copy_nonoverlapping(noise_pub32, noise_pub.as_mut_ptr(), 32);
             ptr::copy_nonoverlapping(holder_secret32, holder_sec.as_mut_ptr(), 32);
         }
-        let token_bytes = unsafe { slice::from_raw_parts(token_ptr, token_len) };
+        let Some(token_bytes) = (unsafe { checked_slice(token_ptr, token_len) }) else {
+            wipe_bytes(&mut holder_sec);
+            return ptr::null_mut();
+        };
         let cert_opt = if cert_der_len == 0 {
             None
         } else {
-            Some(unsafe { slice::from_raw_parts(cert_der_ptr, cert_der_len) })
+            let Some(s) = (unsafe { checked_slice(cert_der_ptr, cert_der_len) }) else {
+                wipe_bytes(&mut holder_sec);
+                return ptr::null_mut();
+            };
+            Some(s)
         };
 
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
@@ -461,9 +489,11 @@ pub unsafe extern "C" fn zep_client_connect(
             .enable_all()
             .build()
         else {
+            wipe_bytes(&mut holder_sec);
             return ptr::null_mut();
         };
         let holder = AuthorityKeypair::from_secret_bytes(holder_sec);
+        wipe_bytes(&mut holder_sec);
         let client_res = rt.block_on(ZepClient::connect_uri(
             uri_str,
             noise_pub,

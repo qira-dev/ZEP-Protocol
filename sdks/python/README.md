@@ -1,6 +1,6 @@
-# ZEP Protocol Python SDK (`zep-protocol` v6.0.0)
+# ZEP Protocol Python SDK (`zep-protocol` v7.0.1)
 
-Zero-dependency Python SDK for the **Zero-copy Execution Protocol (ZEP v6.0.0)**:
+Zero-dependency Python SDK for the **Zero-copy Execution Protocol (ZEP v7.0.1)**:
 
 - **`zep_protocol.canon`** — Pure-Python 32-byte ZEP wire header codec (Castagnoli `CRC32C`, `Flags.TYPED_RESULT`, conflicting `SLAB` flag checks) + deterministic `ZEP-Canon` encoders/decoders for all 11 normative payloads plus `ErrorPayload`, `WindowUpdatePayload`, `ResumePayload`, `SlabDescriptor`, and `http(s)`-only `discover_well_known()` / `exchange_token()` helpers. Verified byte-for-byte against `spec/vectors/*.bin`.
 - **`zep_protocol.ffi`** — Thread-safe `ctypes` bindings for native `libzep` (`crates/zep-ffi`) exposing:

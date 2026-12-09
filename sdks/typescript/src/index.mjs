@@ -1,4 +1,4 @@
-// Official TypeScript / Node.js SDK for ZEP v6.0 (Zero-copy Execution Protocol)
+// Official TypeScript / Node.js SDK for ZEP v7.0.1 (Zero-copy Execution Protocol)
 // Pure zero-dependency ES Module implementing 32-byte ZEP headers (Castagnoli CRC32C),
 // deterministic ZEP-Canon codecs for all normative payloads, binary framing, and zepd discovery helpers.
 

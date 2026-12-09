@@ -147,13 +147,18 @@ impl DagRunner {
         let mut completed_outputs: Vec<Vec<u8>> = Vec::new();
 
         for (idx, step) in dag.steps.iter().enumerate() {
-            let resolved_arg = substitute_prev(&step.arg, &prev_out, MAX_RESOLVED_ARG_BYTES)
-                .map_err(|(code, msg)| DagPartialFailure {
-                    failed_step_index: idx,
-                    error_code: code,
-                    message: msg,
-                    completed_outputs: completed_outputs.clone(),
-                })?;
+            let resolved_arg = substitute_refs(
+                &step.arg,
+                &prev_out,
+                &completed_outputs,
+                MAX_RESOLVED_ARG_BYTES,
+            )
+            .map_err(|(code, msg)| DagPartialFailure {
+                failed_step_index: idx,
+                error_code: code,
+                message: msg,
+                completed_outputs: completed_outputs.clone(),
+            })?;
             gate(idx, step.cap_id, &resolved_arg).map_err(|(code, msg)| DagPartialFailure {
                 failed_step_index: idx,
                 error_code: code,
@@ -218,9 +223,12 @@ impl DagRunner {
     }
 }
 
-fn substitute_prev(
+const STEP_PREFIX: &[u8] = b"$STEP[";
+
+fn substitute_refs(
     arg: &[u8],
     prev: &[u8],
+    completed: &[Vec<u8>],
     max_bytes: usize,
 ) -> Result<Vec<u8>, (ErrorCode, String)> {
     if arg == PREV_TOKEN {
@@ -259,6 +267,48 @@ fn substitute_prev(
             }
             out.extend_from_slice(prev);
             i += PREV_TOKEN.len();
+        } else if i + STEP_PREFIX.len() <= arg.len()
+            && &arg[i..i + STEP_PREFIX.len()] == STEP_PREFIX
+        {
+            let rest = &arg[i + STEP_PREFIX.len()..];
+            let Some(close) = rest.iter().position(|&b| b == b']') else {
+                return Err((
+                    ErrorCode::DecodeError,
+                    "unterminated $STEP[i] reference".to_owned(),
+                ));
+            };
+            let idx_str = std::str::from_utf8(&rest[..close]).map_err(|_| {
+                (
+                    ErrorCode::DecodeError,
+                    "invalid UTF-8 in $STEP[i] reference".to_owned(),
+                )
+            })?;
+            let step_idx: usize = idx_str.parse().map_err(|_| {
+                (
+                    ErrorCode::DecodeError,
+                    format!("invalid $STEP[{idx_str}] index"),
+                )
+            })?;
+            let step_out = completed.get(step_idx).ok_or_else(|| {
+                (
+                    ErrorCode::DecodeError,
+                    format!("$STEP[{step_idx}] references uncompleted step"),
+                )
+            })?;
+            let next_len = out.len().checked_add(step_out.len()).ok_or_else(|| {
+                (
+                    ErrorCode::PayloadTooLarge,
+                    "$STEP expansion overflow".to_owned(),
+                )
+            })?;
+            if next_len > max_bytes {
+                return Err((
+                    ErrorCode::PayloadTooLarge,
+                    format!("$STEP[{step_idx}] expansion exceeded {max_bytes} bytes"),
+                ));
+            }
+            out.extend_from_slice(step_out);
+            i += STEP_PREFIX.len() + close + 1;
         } else {
             if out.len() >= max_bytes {
                 return Err((

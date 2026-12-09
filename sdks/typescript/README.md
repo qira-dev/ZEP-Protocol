@@ -1,6 +1,6 @@
-# ZEP Protocol TypeScript / Node.js SDK (`@qira-dev/zep-protocol` v6.0.0)
+# ZEP Protocol TypeScript / Node.js SDK (`@qira-dev/zep-protocol` v7.0.1)
 
-Zero-dependency ES Module + TypeScript declarations for the **Zero-copy Execution Protocol (ZEP v6.0.0)**:
+Zero-dependency ES Module + TypeScript declarations for the **Zero-copy Execution Protocol (ZEP v7.0.1)**:
 
 - Full 32-byte ZEP wire header encoder/decoder with Castagnoli `CRC32C` (`0x82F63B78`), `Flags.TYPED_RESULT`, and conflicting-flag checks.
 - Binary frame helpers (`packBinaryFrame` / `unpackBinaryFrame`) for direct WebSocket / stream framing.

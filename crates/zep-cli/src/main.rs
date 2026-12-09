@@ -365,6 +365,17 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let grant_file_path = if ephemeral_grant {
+        match zep_daemon::write_owner_grant_file(&server_id, &grant) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return Err(format!("failed to persist ephemeral owner grant file: {e}"));
+            }
+        }
+    } else {
+        None
+    };
+
     let cfg = DaemonConfig {
         server_id,
         root_dir,
@@ -407,10 +418,11 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     if let Some(ref cert_path) = write_cert_path {
         println!("  TLS Cert  : {}", cert_path.display());
     }
-    if ephemeral_grant {
+    if let Some(ref grant_path) = grant_file_path {
         eprintln!(
             "  Notice    : ZEP_OWNER_GRANT was unset; generated an ephemeral CSPRNG grant secret."
         );
+        eprintln!("  Grant file: {} (mode 0600)", grant_path.display());
     }
     println!("  Press Ctrl+C to shut down cleanly.");
     let _ = io::stdout().flush();
@@ -419,6 +431,9 @@ async fn cmd_daemon(args: &[String]) -> Result<(), String> {
     daemon.shutdown().await;
     if let Some(ref cert_path) = write_cert_path {
         let _ = fs::remove_file(cert_path);
+    }
+    if let Some(ref grant_path) = grant_file_path {
+        let _ = fs::remove_file(grant_path);
     }
     Ok(())
 }
@@ -1094,10 +1109,12 @@ fn trace_audit_jsonl(content: &str) -> Result<Vec<String>, String> {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("line {}: missing subject", idx + 1))?
             .to_owned();
-        let cap_id =
-            v.get("cap_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| format!("line {}: missing cap_id", idx + 1))? as u32;
+        let cap_id_u64 = v
+            .get("cap_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("line {}: missing cap_id", idx + 1))?;
+        let cap_id = u32::try_from(cap_id_u64)
+            .map_err(|_| format!("line {}: cap_id out of u32 range", idx + 1))?;
         let args_blake3_hex = v
             .get("args_blake3")
             .and_then(Value::as_str)
@@ -1366,7 +1383,7 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
             policy: policy.as_deref(),
             audit_log: audit_log.as_deref(),
         },
-    );
+    )?;
 
     match action {
         "render" | "install" => {
@@ -1380,6 +1397,14 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
             if let Some(parent) = spec.path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&spec.path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to overwrite symlink at {}",
+                        spec.path.display()
+                    ));
+                }
             }
             fs::write(&spec.path, &spec.content)
                 .map_err(|e| format!("write {}: {e}", spec.path.display()))?;
@@ -1751,7 +1776,8 @@ mod tests {
                 policy: None,
                 audit_log: None,
             },
-        );
+        )
+        .unwrap();
         #[cfg(target_os = "linux")]
         assert!(spec
             .content

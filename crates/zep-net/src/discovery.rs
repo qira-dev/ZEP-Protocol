@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Standard ZEP v6.0 Service Discovery & Zero-Trust Federation:
+//! Standard ZEP v7.0.1 Service Discovery & Zero-Trust Federation:
 //! - Remote discovery via `GET /.well-known/zep.json` ([`ZepDiscoveryManifest`]).
 //! - Local zero-config auto-discovery via `$XDG_RUNTIME_DIR/zep/services.d/*.json`
 //!   ([`LocalServiceDescriptor`]).
@@ -209,6 +209,13 @@ impl ZepDiscoveryManifest {
             self.verify_signature()?;
         }
         Ok(())
+    }
+
+    /// Validates all manifest fields and requires a valid Ed25519 signature over the canonical
+    /// manifest payload (rejects unsigned manifests).
+    pub fn validate_signed(&self) -> Result<(), NetError> {
+        self.validate()?;
+        self.verify_signature()
     }
 
     pub fn noise_pubkey_bytes(&self) -> Result<[u8; 32], NetError> {
@@ -517,7 +524,7 @@ mod tests {
     fn discovery_manifest_and_local_registry_roundtrip() {
         let root_auth = AuthorityKeypair::generate();
         let mut manifest = ZepDiscoveryManifest {
-            zep_version: "6.0.0".into(),
+            zep_version: "7.0.1".into(),
             wire_version: 1,
             codecs: vec!["zep-canon".into(), "rkyv".into()],
             server_id: "pc-control.local".into(),
@@ -564,7 +571,7 @@ mod tests {
         let desc = LocalServiceDescriptor {
             name: "pc-control".into(),
             pid: std::process::id(),
-            zep_version: "6.0.0".into(),
+            zep_version: "7.0.1".into(),
             transports: manifest.transports.clone(),
             http_discovery_url: Some("http://127.0.0.1:8820/.well-known/zep.json".into()),
             noise_static_pubkey: manifest.noise_static_pubkey.clone(),

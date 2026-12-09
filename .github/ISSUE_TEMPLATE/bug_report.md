@@ -21,7 +21,7 @@ labels: bug
 - [ ] CLI / Conformance (`zep-cli`)
 
 ## Environment
-- **ZEP Version:** (e.g. `v6.0.0`)
+- **ZEP Version:** (e.g. `v7.0.1`)
 - **OS & Architecture:** (e.g. Linux x86_64, macOS arm64, Windows x86_64)
 - **Rust / Python / Node Version:**
 

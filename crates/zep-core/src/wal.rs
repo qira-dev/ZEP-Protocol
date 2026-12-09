@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use zep_wire::ErrorCode;
 
-const WAL_MAGIC: [u8; 4] = *b"ZWAL";
-const WAL_HEADER_LEN: u64 = 32; // magic(4) + cap_id(4) + idempotency_key(16) + status(4) + completed(4)
+const WAL_MAGIC_V1: [u8; 4] = *b"ZWAL";
+const WAL_HEADER_LEN_V1: u64 = 32; // magic(4) + cap_id(4) + idempotency_key(16) + status(4) + completed(4)
+const WAL_MAGIC_V2: [u8; 4] = *b"ZWL2";
+const WAL_HEADER_LEN_V2: u64 = 64; // v1(32) + owner_pubkey(32); flags bit 0 = completed, bit 1 = has_owner
+const WAL_FLAG_COMPLETED: u32 = 1 << 0;
+const WAL_FLAG_HAS_OWNER: u32 = 1 << 1;
 pub const MAX_WAL_JOBS: usize = 4096;
 pub const MAX_WAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Completed job WALs older than this are garbage-collected on open / explicit `gc()`.
@@ -46,6 +50,7 @@ pub struct JobMeta {
     pub total_bytes: u64,
     pub completed: bool,
     pub exit_status: u32,
+    pub owner_pubkey: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +71,7 @@ pub struct JobWal {
     dir: PathBuf,
     next_job_id: u64,
     jobs: HashMap<u64, JobMeta>,
+    header_lens: HashMap<u64, u64>,
     idempotency_index: HashMap<u128, u64>,
 }
 
@@ -76,6 +82,7 @@ impl JobWal {
         fs::create_dir_all(&dir)?;
 
         let mut jobs = HashMap::new();
+        let mut header_lens = HashMap::new();
         let mut idempotency_index = HashMap::new();
         let mut max_id = 0u64;
 
@@ -101,22 +108,44 @@ impl JobWal {
             let Ok(meta_fs) = f.metadata() else {
                 continue;
             };
-            if meta_fs.len() < WAL_HEADER_LEN {
+            if meta_fs.len() < WAL_HEADER_LEN_V1 {
                 continue;
             }
-            let mut hdr = [0u8; WAL_HEADER_LEN as usize];
-            if f.read_exact(&mut hdr).is_err() || hdr[0..4] != WAL_MAGIC {
+            let mut hdr = [0u8; WAL_HEADER_LEN_V1 as usize];
+            if f.read_exact(&mut hdr).is_err() {
                 continue;
             }
+            let (hdr_len, owner_pubkey, completed) = if hdr[0..4] == WAL_MAGIC_V2 {
+                if meta_fs.len() < WAL_HEADER_LEN_V2 {
+                    continue;
+                }
+                let mut owner_buf = [0u8; 32];
+                if f.read_exact(&mut owner_buf).is_err() {
+                    continue;
+                }
+                let flags = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+                let owner = if (flags & WAL_FLAG_HAS_OWNER) != 0 {
+                    Some(owner_buf)
+                } else {
+                    None
+                };
+                (WAL_HEADER_LEN_V2, owner, (flags & WAL_FLAG_COMPLETED) != 0)
+            } else if hdr[0..4] == WAL_MAGIC_V1 {
+                let completed = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) != 0;
+                (WAL_HEADER_LEN_V1, None, completed)
+            } else {
+                continue;
+            };
+
             let cap_id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
             let mut key_bytes = [0u8; 16];
             key_bytes.copy_from_slice(&hdr[8..24]);
             let idempotency_key = u128::from_le_bytes(key_bytes);
             let exit_status = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-            let completed = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) != 0;
-            let total_bytes = meta_fs.len() - WAL_HEADER_LEN;
+            let total_bytes = meta_fs.len() - hdr_len;
 
             idempotency_index.insert(idempotency_key, job_id);
+            header_lens.insert(job_id, hdr_len);
             jobs.insert(
                 job_id,
                 JobMeta {
@@ -126,6 +155,7 @@ impl JobWal {
                     total_bytes,
                     completed,
                     exit_status,
+                    owner_pubkey,
                 },
             );
         }
@@ -134,6 +164,7 @@ impl JobWal {
             dir,
             next_job_id: max_id.saturating_add(1),
             jobs,
+            header_lens,
             idempotency_index,
         };
         let _ = wal.gc();
@@ -176,6 +207,7 @@ impl JobWal {
         for id in doomed {
             if fs::remove_file(self.job_path(id)).is_ok() {
                 self.jobs.remove(&id);
+                self.header_lens.remove(&id);
                 self.idempotency_index.retain(|_, mapped| *mapped != id);
                 removed += 1;
             }
@@ -194,6 +226,17 @@ impl JobWal {
         idempotency_key: u128,
         cap_id: u32,
     ) -> io::Result<(u64, bool)> {
+        self.create_or_dedup_owned(idempotency_key, cap_id, None)
+    }
+
+    /// Creates a new WAL job durably persisting `owner_pubkey` inside the `ZWL2` header so
+    /// cross-tenant `RESUME` isolation survives daemon restarts.
+    pub fn create_or_dedup_owned(
+        &mut self,
+        idempotency_key: u128,
+        cap_id: u32,
+        owner_pubkey: Option<[u8; 32]>,
+    ) -> io::Result<(u64, bool)> {
         if let Some(&existing) = self.idempotency_index.get(&idempotency_key) {
             return Ok((existing, true));
         }
@@ -206,11 +249,19 @@ impl JobWal {
 
         let job_id = self.next_job_id;
 
-        let mut hdr = [0u8; WAL_HEADER_LEN as usize];
-        hdr[0..4].copy_from_slice(&WAL_MAGIC);
+        let mut hdr = [0u8; WAL_HEADER_LEN_V2 as usize];
+        hdr[0..4].copy_from_slice(&WAL_MAGIC_V2);
         hdr[4..8].copy_from_slice(&cap_id.to_le_bytes());
         hdr[8..24].copy_from_slice(&idempotency_key.to_le_bytes());
-        // exit_status = 0, completed = 0
+        let flags = if owner_pubkey.is_some() {
+            WAL_FLAG_HAS_OWNER
+        } else {
+            0
+        };
+        hdr[28..32].copy_from_slice(&flags.to_le_bytes());
+        if let Some(owner) = owner_pubkey {
+            hdr[32..64].copy_from_slice(&owner);
+        }
 
         let mut f = OpenOptions::new()
             .create_new(true)
@@ -222,6 +273,7 @@ impl JobWal {
 
         self.next_job_id = job_id.saturating_add(1);
         self.idempotency_index.insert(idempotency_key, job_id);
+        self.header_lens.insert(job_id, WAL_HEADER_LEN_V2);
         self.jobs.insert(
             job_id,
             JobMeta {
@@ -231,6 +283,7 @@ impl JobWal {
                 total_bytes: 0,
                 completed: false,
                 exit_status: 0,
+                owner_pubkey,
             },
         );
         Ok((job_id, false))
@@ -267,7 +320,13 @@ impl JobWal {
             .map_err(|_| ErrorCode::ExecFailed)?;
         f.write_all(&exit_status.to_le_bytes())
             .map_err(|_| ErrorCode::ExecFailed)?;
-        f.write_all(&1u32.to_le_bytes())
+        let flags = WAL_FLAG_COMPLETED
+            | if meta.owner_pubkey.is_some() {
+                WAL_FLAG_HAS_OWNER
+            } else {
+                0
+            };
+        f.write_all(&flags.to_le_bytes())
             .map_err(|_| ErrorCode::ExecFailed)?;
         sync_file_durable(&f).map_err(|_| ErrorCode::ExecFailed)?;
         meta.completed = true;
@@ -295,9 +354,14 @@ impl JobWal {
         let to_read = avail
             .min(max_bytes)
             .min(zep_wire::MAX_FRAME_PAYLOAD as usize);
+        let hdr_len = self
+            .header_lens
+            .get(&job_id)
+            .copied()
+            .unwrap_or(WAL_HEADER_LEN_V2);
         let mut data = vec![0u8; to_read];
         if to_read > 0 {
-            f.seek(SeekFrom::Start(WAL_HEADER_LEN + byte_offset))
+            f.seek(SeekFrom::Start(hdr_len + byte_offset))
                 .map_err(|_| ErrorCode::ExecFailed)?;
             f.read_exact(&mut data).map_err(|_| ErrorCode::ExecFailed)?;
         }
@@ -406,6 +470,7 @@ impl JobStore for InMemoryJobStore {
                     total_bytes: 0,
                     completed: false,
                     exit_status: 0,
+                    owner_pubkey: None,
                 },
                 Vec::new(),
             ),

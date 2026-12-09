@@ -152,7 +152,7 @@ fn chaos_circuit_breaker_stream_table_quota_and_tlv_negotiation() {
     }];
     assert_eq!(
         validate_tlv_extensions(&unknown_critical, &[]),
-        Err(ErrorCode::DecodeError)
+        Err(ErrorCode::UnsupportedVersion)
     );
 }
 

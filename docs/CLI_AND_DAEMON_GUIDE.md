@@ -1,4 +1,4 @@
-# ZEP CLI & Standalone Daemon Guide (`v6.0.0`)
+# ZEP CLI & Standalone Daemon Guide (`v7.0.1`)
 
 Complete operational reference for the **`zep`** CLI, **`zepd`** standalone multi-transport daemon, remote encrypted execution, offline capability attenuation, and polyglot client connections.
 

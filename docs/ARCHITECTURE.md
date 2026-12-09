@@ -1,6 +1,6 @@
-# ZEP Protocol — System Architecture (`v6.0.0`)
+# ZEP Protocol — System Architecture (`v7.0.1`)
 
-This document explains the internal architecture, crate dependency graph, OS-independence boundary, cryptographic trust lifecycle, and memory-safety guarantees of **ZEP (Zero-copy Execution Protocol) v6.0.0**.
+This document explains the internal architecture, crate dependency graph, OS-independence boundary, cryptographic trust lifecycle, and memory-safety guarantees of **ZEP (Zero-copy Execution Protocol) v7.0.1**.
 
 ---
 

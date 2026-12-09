@@ -1,6 +1,6 @@
-# ZEP — Zero-copy Execution Protocol Specification (v6.0.0)
+# ZEP — Zero-copy Execution Protocol Specification (v7.0.1)
 
-**Status:** Release Standard (`v6.0.0`)  
+**Status:** Release Standard (`v7.0.1`)  
 **Wire Version:** `0x01` (forward-compatible wire framing; adds `ZPOP` Proof-of-Possession `AUTH`, `ZEP-APPROVAL-V2` session-bound Ed25519 approvals, `flags::TYPED_RESULT (0x80)`, `TlvExtension`, `NoiseIkStrikeRegister` 0-RTT anti-replay, and Ed25519-signed `/.well-known/zep.json` manifests)  
 **Transport Independence:** Normative over any ordered, message- or byte-stream transport (`zep+quic://`, `zep+wss://`, `zep+shm://`, or custom bindings).  
 **Golden Binary Test Vectors:** `spec/vectors/*.bin` (normative byte-for-byte fixtures verified by Rust, Python, TypeScript/Node.js, and C11).
@@ -155,7 +155,7 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
                                              |
                                       (peer crash / epoch++)
                                              v
-                                         RECOVERING --(RESUME OK)--> READY
+                                         RECOVERING --(AUTH OK)--> READY --(RESUME)--> READY
 ```
 
 - Every inbound `seq` **MUST** be strictly greater than the previous accepted `seq` within the same `epoch`.
@@ -167,7 +167,8 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 
 ### 4.1 Noise E2EE Profile
 - **Patterns:** `Noise_IK_25519_ChaChaPoly_BLAKE3` (known responder static key, 1-RTT) and `Noise_XX_25519_ChaChaPoly_BLAKE3` (first-contact mutual auth, 1.5-RTT). Key derivation uses BLAKE3 keyed-mode KDF (`blake3::keyed_hash`) with domain separation for `HKDF` and `REKEY`.
-- **Transport Nonce (96-bit):** `[epoch_le (4B) || seq_le (8B)]`. Both TX and RX **MUST** enforce strictly monotonic `(epoch, seq)` ordering to prevent ChaCha20-Poly1305 nonce reuse or replay.
+- **Transport Nonce (96-bit):** `[epoch_le (4B) || seq_le (8B)]`. Both TX and RX **MUST** enforce strictly monotonic `(epoch, seq)` ordering and **MUST** reject the reserved Noise `REKEY` nonce (`epoch = 0, seq = u64::MAX`, i.e. `[0, 0, 0, 0, 0xFF..0xFF]`) with `InvalidState`/`CryptoError` so transport frames can never collide with `REKEY(k)`.
+- **Mandatory Post-`HELLO` Encryption:** Clients and servers **MUST** unconditionally require `flags::E2EE` and AEAD authentication on every post-`HELLO` frame (plaintext downgrade frames **MUST** be rejected).
 - **Associated Data (AD):** Exact 28-byte wire header prefix `bytes[0..28]`. Any mutation of header fields (`opcode`, `flags`, `lane`, `stream_id`, `payload_len`, `seq`, `epoch`) **MUST** fail AEAD verification with `CryptoError(14)`.
 - **0-RTT Anti-Replay:** Servers accepting QUIC TLS 1.3 0-RTT early data **MUST** maintain a bounded `NoiseIkStrikeRegister` over the 32-byte initiator ephemeral public key in `Opcode::Hello` and reject duplicates with `ReplayDetected(15)`.
 - **Rekeying:** Both peers deterministically execute Noise `REKEY(k)` every `2^20` frames (default) or 1 hour.
@@ -186,7 +187,7 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 
 ### 4.4 Cryptographic Human-in-the-Loop Approval (`ZEP-APPROVAL-V2`)
 - Sensitive capabilities emit `APPROVAL_REQ(approval_id, cap_id, args_blake3, summary)` using a CSPRNG `approval_id` and hashing the **post-`$PREV`-expanded** argument bytes.
-- The trusted owner signs `("ZEP-APPROVAL-V2" || u32_le server_id.len || server_id || handshake_hash[32] || approval_id_le || cap_id_le || args_blake3 || blake3(summary) || approved_u8 || expires_at_unix_le)` with Ed25519 and replies with 113-byte `APPROVAL_RESP`.
+- The trusted owner signs `("ZEP-APPROVAL-V2" || u16_le server_id.len || server_id || handshake_hash[32] || approval_id_le || cap_id_le || args_blake3 || blake3(summary) || approved_u8 || expires_at_unix_le)` with Ed25519 and replies with 113-byte `APPROVAL_RESP`.
 - Workers **MUST** track consumed `approval_id` values per session (single-use) and reject approvals with mismatched `args_blake3`, `summary`, `server_id`, `handshake_hash`, untrusted `approver_pubkey`, expired `expires_at_unix`, or invalid signature with `ApprovalDenied(20)` (or `ReplayDetected(15)` on reuse).
 
 ---
@@ -208,18 +209,18 @@ INIT --(HELLO)--> AUTH_WAIT --(AUTH OK)--> READY --(CLOSE)--> DRAINING --(CLOSE)
 
 ---
 
-## 6. Protocol Extensions, Operations & Post-Quantum Readiness (`v6.0.0`)
+## 6. Protocol Extensions, Operations & Post-Quantum Readiness (`v7.0.1`)
 
 ### 6.1 `HELLO` Capability Negotiation & Critical TLV Rules
-- `HelloCapabilitiesPayload` (`ZEP-Canon`) negotiates protocol version, capability bitmask (`ZSTD`, `EXEC_DAG`, `PUBSUB`, `APPROVAL_V2`, `PQ_HYBRID`, `SHM_SLAB`), and ordered `CipherSuite` preference (`NoiseIk25519ChaChaPolyBlake3`, `NoiseXx25519ChaChaPolyBlake3`, `HybridX25519MlKem768ChaChaPolyBlake3`).
+- `HelloCapabilitiesPayload` (`ZEP-Canon`) is exchanged inside the encrypted `Noise_IK` `HELLO` handshake payload and negotiates `wire_version`, `codec_mask`, `CipherSuite` (`NoiseIkX25519ChaChaPolyBlake3 = 1`, `NoiseXxX25519ChaChaPolyBlake3 = 2`, `HybridX25519MlKem768ChaChaPolyBlake3 = 3`, requiring exact cipher suite agreement), and capability bitmask (`TLV_EXTENSIONS`, `ZSTD_COMPRESSION`, `SEALED_SLABS`, `CAP_INDEX_PAGINATION`, `STREAM_FSM`, `GRACEFUL_DRAIN`, `PQ_HYBRID_READY`).
 - `TlvExtension` tags follow the critical-bit rule (`0x8000`): unknown non-critical tags are skipped safely; unknown critical tags **MUST** be rejected with `UnsupportedVersion(2)`.
 
 ### 6.2 Post-Quantum Hybrid Combiner (`Noise_IKpsk0_25519+MLKEM768_ChaChaPoly_BLAKE3`)
-- `NoiseHandshake::new_hybrid_ik_initiator` / `new_hybrid_ik_responder` mixes a 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768) into both the Noise chaining key (`mix_key`) and transcript hash (`mix_hash`), binding `CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3` into the handshake transcript. A mismatched PQ secret deterministically fails `AEAD` verification on message 1.
+- `NoiseHandshake::new_hybrid_ik_initiator` / `new_hybrid_ik_responder` rejects all-zero inputs (`InvalidDhKey`) and mixes a caller-supplied 32-byte post-quantum KEM shared secret (e.g., from an external ML-KEM-768 encapsulation) using Noise §9.2 `MixKeyAndHash` (3-output BLAKE3 HKDF `(ck, temp_h, temp_k)` -> `mix_hash(temp_h)` + `initialize_key(temp_k)`), binding `CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3` into the handshake transcript. Native in-protocol ML-KEM-768 KEM encapsulation is planned for a future wire revision.
 
 ### 6.3 Stream Lifecycle, Quotas, Policy-as-Code & Tamper-Evident Audit
-- **Stream Table:** Per-stream HTTP/2-style state machine (`Idle -> Open -> HalfClosedLocal|HalfClosedRemote -> Closed`), capped at `MAX_CONCURRENT_STREAMS = 1024`, with idempotent `CANCEL` and graceful `GOAWAY` draining.
-- **Policy-as-Code (`ZEP-POLICY-V1`):** Local declarative policy files (`zepd --policy <file>`) evaluate strict `Deny > RequireApproval > Allow > default` precedence before execution.
-- **Tamper-Evident Audit (`--audit-log`):** Append-only OTLP-friendly JSONL records linked via a BLAKE3 hash chain (`prev_hash` → `entry_hash`), verifiable offline via `zep trace --audit <file.jsonl>`.
-- **Enterprise Key Management:** `KeyRing::save_encrypted` / `load_encrypted` (`ZEP-KEYRING-ENC-V1`, stretched salted BLAKE3 KDF + ChaCha20-Poly1305 AEAD, mode `0600`), multi-issuer `TrustBundle` with per-issuer capability ceilings, `DaemonConfig::trusted_issuers`, `grant_type: "oidc_bearer"`, and pluggable `ApprovalBroker`.
+- **Stream Table:** Per-stream HTTP/2-style state machine (`Idle -> Open -> HalfClosedLocal|HalfClosedRemote -> Closed`), capped at `MAX_CONCURRENT_STREAMS = 1024`, enforcing strictly monotonic peer stream IDs (closed/cancelled IDs cannot be reopened), with idempotent `CANCEL` and graceful `GOAWAY` draining.
+- **Policy-as-Code (`ZEP-POLICY-V1`):** Local declarative policy files (`zepd --policy <file>`) lexically normalize paths (collapsing `//` and `/./`, stripping Windows `\\?\`, case-folding on macOS/Windows, and failing closed to `Deny` on `..` or NUL) and evaluate strict `Deny > RequireApproval > Allow > default` precedence before execution.
+- **Tamper-Evident Audit (`--audit-log`):** Append-only OTLP-friendly JSONL records linked via a length-prefixed BLAKE3 hash chain (`ZEP-AUDIT-V2`, resuming from the last persisted `entry_hash` across daemon restarts), verifiable offline via `zep trace --audit <file.jsonl>`.
+- **Enterprise Key Management:** `KeyRing::save_encrypted` / `load_encrypted` (`ZEP-KEYRING-ENC-V1`, stretched salted BLAKE3 KDF + ChaCha20-Poly1305 AEAD, fd-level `O_NOFOLLOW` + `fstat` mode `0600`), multi-issuer `TrustBundle` with per-issuer capability ceilings, `DaemonConfig::trusted_issuers`, `grant_type: "oidc_bearer"` (static bearer secret exchange intended behind a TLS/IdP-terminating reverse proxy), and pluggable `ApprovalBroker`.
 

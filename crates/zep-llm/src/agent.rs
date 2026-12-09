@@ -231,9 +231,9 @@ impl<D: LlmDriver> ZepAgentLoop<D> {
         );
 
         let system_prompt = if used_progressive_mode {
-            "You are connected directly to a native ZEP v6.0 worker (zero MCP). Use zep_search to discover capabilities and BLAKE3 pins, zep_inspect to read schemas, and zep_run_dag to execute 1 or more steps in one round-trip."
+            "You are connected directly to a native ZEP v7.0.1 worker (zero MCP). Use zep_search to discover capabilities and BLAKE3 pins, zep_inspect to read schemas, and zep_run_dag to execute 1 or more steps in one round-trip."
         } else {
-            "You are connected directly to a native ZEP v6.0 worker (zero MCP). Call the projected ZEP capabilities directly."
+            "You are connected directly to a native ZEP v7.0.1 worker (zero MCP). Call the projected ZEP capabilities directly."
         };
 
         let mut messages = vec![format_user_message(provider, user_prompt)];
@@ -405,14 +405,20 @@ impl<D: LlmDriver> ZepAgentLoop<D> {
             .any(|s| s.cap_id > 5 && json_contains_prev(&s.arg_val));
 
         if has_structured_prev {
-            // Execute sequentially with value-level `$PREV` substitution BEFORE rkyv encoding
-            // and evaluate the approval gate on the POST-`$PREV`-expanded encoded bytes!
+            // Execute sequentially with value-level `$PREV` / `$STEP[i]` substitution BEFORE rkyv
+            // encoding and evaluate the approval gate on the POST-expanded encoded bytes!
             let mut combined = Vec::new();
             let mut prev_out = Vec::new();
+            let mut completed_texts: Vec<String> = Vec::new();
             let max_out = zep_core::DEFAULT_MAX_DAG_OUTPUT_BYTES;
             for (idx, step) in parsed_steps.iter().enumerate() {
                 let prev_text = String::from_utf8_lossy(&prev_out);
-                let resolved_val = match substitute_prev_json(&step.arg_val, &prev_text, max_out) {
+                let resolved_val = match substitute_refs_json(
+                    &step.arg_val,
+                    &prev_text,
+                    &completed_texts,
+                    max_out,
+                ) {
                     Ok(v) => v,
                     Err(e) => return err_result(format!("step {idx}: {e}")),
                 };
@@ -437,6 +443,7 @@ impl<D: LlmDriver> ZepAgentLoop<D> {
                 }
                 combined.extend_from_slice(&(out.len() as u32).to_le_bytes());
                 combined.extend_from_slice(&out);
+                completed_texts.push(String::from_utf8_lossy(&out).into_owned());
                 prev_out = out;
             }
             return TypedResultPayload {
@@ -465,7 +472,9 @@ impl<D: LlmDriver> ZepAgentLoop<D> {
         }
 
         if self.remote_client.is_some() {
-            // Check local approval gates on each step before dispatching remote server-side EXEC_DAG.
+            // Check local approval gates on each static step before dispatching remote EXEC_DAG;
+            // if an approval hook is installed, also wire it into `exec_dag_with_approval` so
+            // server-side post-`$PREV`/`$STEP[i]` ApprovalReq frames are signed & verified live!
             for (idx, step) in steps.iter().enumerate() {
                 if let Err(e) = self.enforce_approval_if_needed(
                     step.cap_id,
@@ -479,7 +488,16 @@ impl<D: LlmDriver> ZepAgentLoop<D> {
                 }
             }
             if let Some(cli) = self.remote_client.as_mut() {
-                return match cli.exec_dag(steps, idem).await {
+                let remote_res = if let Some(h) = self.approval_hook.as_ref() {
+                    cli.exec_dag_with_approval(steps, idem, |areq, _hs_hash| match h(areq) {
+                        ApprovalDecision::Signed(resp) => Some(resp),
+                        ApprovalDecision::Denied(_) => None,
+                    })
+                    .await
+                } else {
+                    cli.exec_dag(steps, idem).await
+                };
+                return match remote_res {
                     Ok(res) => TypedResultPayload {
                         status: res.status,
                         parts: vec![zep_wire::ContentPart::text(
@@ -670,41 +688,75 @@ fn summarize_cap_call(cap_id: u32, arg: &Value) -> String {
 
 fn json_contains_prev(v: &Value) -> bool {
     match v {
-        Value::String(s) => s.contains("$PREV"),
+        Value::String(s) => s.contains("$PREV") || s.contains("$STEP["),
         Value::Array(a) => a.iter().any(json_contains_prev),
         Value::Object(m) => m.values().any(json_contains_prev),
         _ => false,
     }
 }
 
-fn substitute_prev_json(v: &Value, prev: &str, max_bytes: usize) -> Result<Value, String> {
+fn substitute_refs_json(
+    v: &Value,
+    prev: &str,
+    completed: &[String],
+    max_bytes: usize,
+) -> Result<Value, String> {
     match v {
         Value::String(s) => {
-            if !s.contains("$PREV") {
+            if !s.contains("$PREV") && !s.contains("$STEP[") {
                 return Ok(Value::String(s.clone()));
             }
-            let count = s.matches("$PREV").count();
-            let est = s
-                .len()
-                .saturating_sub(count * 5)
-                .checked_add(count.saturating_mul(prev.len()))
-                .ok_or_else(|| "$PREV expansion overflow".to_owned())?;
-            if est > max_bytes {
-                return Err(format!("$PREV expansion exceeds {max_bytes} bytes"));
+            let mut out = String::with_capacity(s.len().min(max_bytes));
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if s[i..].starts_with("$PREV") {
+                    if out.len().saturating_add(prev.len()) > max_bytes {
+                        return Err(format!("$PREV expansion exceeds {max_bytes} bytes"));
+                    }
+                    out.push_str(prev);
+                    i += 5;
+                } else if s[i..].starts_with("$STEP[") {
+                    let rest = &s[i + 6..];
+                    let Some(close) = rest.find(']') else {
+                        return Err("unterminated $STEP[i] reference".to_owned());
+                    };
+                    let idx: usize = rest[..close]
+                        .parse()
+                        .map_err(|_| format!("invalid $STEP[{}] index", &rest[..close]))?;
+                    let step_out = completed
+                        .get(idx)
+                        .ok_or_else(|| format!("$STEP[{idx}] references uncompleted step"))?;
+                    if out.len().saturating_add(step_out.len()) > max_bytes {
+                        return Err(format!("$STEP[{idx}] expansion exceeds {max_bytes} bytes"));
+                    }
+                    out.push_str(step_out);
+                    i += 6 + close + 1;
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                        return Err(format!("DAG expansion exceeds {max_bytes} bytes"));
+                    }
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
             }
-            Ok(Value::String(s.replace("$PREV", prev)))
+            Ok(Value::String(out))
         }
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                out.push(substitute_prev_json(item, prev, max_bytes)?);
+                out.push(substitute_refs_json(item, prev, completed, max_bytes)?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, val) in map {
-                out.insert(k.clone(), substitute_prev_json(val, prev, max_bytes)?);
+                out.insert(
+                    k.clone(),
+                    substitute_refs_json(val, prev, completed, max_bytes)?,
+                );
             }
             Ok(Value::Object(out))
         }

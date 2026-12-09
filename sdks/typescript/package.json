@@ -1,7 +1,7 @@
 {
   "name": "@qira-dev/zep-protocol",
-  "version": "6.0.0",
-  "description": "Official TypeScript / Node.js SDK for ZEP v6.0 (Zero-copy Execution Protocol): zero-dependency ZEP-Canon wire codec, CRC32C framing, binary frame packing, and /.well-known/zep.json discovery client",
+  "version": "7.0.1",
+  "description": "Official TypeScript / Node.js SDK for ZEP v7.0.1 (Zero-copy Execution Protocol): zero-dependency ZEP-Canon wire codec, CRC32C framing, binary frame packing, and /.well-known/zep.json discovery client",
   "license": "MIT",
   "type": "module",
   "main": "./src/index.mjs",

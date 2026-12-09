@@ -1,4 +1,4 @@
-"""Official Python SDK for ZEP v6.0 (Zero-copy Execution Protocol)."""
+"""Official Python SDK for ZEP v7.0.1 (Zero-copy Execution Protocol)."""
 
 from .canon import (
     HEADER_SIZE,

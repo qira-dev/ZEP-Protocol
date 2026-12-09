@@ -67,7 +67,13 @@ impl PolicyEngine {
 
     /// Evaluates all matching rules with strict precedence:
     /// `Deny` > `RequireApproval` > `Allow` > `default_decision`.
+    /// Non-normalizable target paths (containing `..` or `\0`) fail closed to `Deny`.
     pub fn evaluate(&self, req: &PolicyRequest<'_>) -> PolicyDecision {
+        if let Some(p) = req.target_path {
+            if normalize_policy_path(p).is_none() {
+                return PolicyDecision::Deny;
+            }
+        }
         let mut saw_approval = false;
         let mut saw_allow = false;
 
@@ -166,6 +172,39 @@ fn parse_decision(s: &str) -> Result<PolicyDecision, SecError> {
     }
 }
 
+/// Lexically normalizes a policy path: rejects NUL bytes and `..` traversal components,
+/// strips Windows extended-length prefixes (`\\?\`, `\\.\`), collapses `//` and `/./`,
+/// and ASCII-lowercases on case-insensitive filesystems (macOS/Windows).
+fn normalize_policy_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let replaced = raw.replace('\\', "/");
+    let trimmed = replaced
+        .strip_prefix("//?/")
+        .or_else(|| replaced.strip_prefix("//./"))
+        .unwrap_or(&replaced);
+    let is_abs = trimmed.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    if is_abs {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let out = out.to_ascii_lowercase();
+    Some(out)
+}
+
 fn rule_matches(rule: &PolicyRule, req: &PolicyRequest<'_>) -> bool {
     if rule.subject_pattern != "*"
         && !rule
@@ -183,14 +222,27 @@ fn rule_matches(rule: &PolicyRule, req: &PolicyRequest<'_>) -> bool {
         let Some(actual) = req.target_path else {
             return false;
         };
-        let norm_actual = actual.replace('\\', "/");
-        let norm_pat = pat.replace('\\', "/");
-        if let Some(prefix) = norm_pat.strip_suffix('*') {
-            if !norm_actual.starts_with(prefix) {
+        let Some(norm_actual) = normalize_policy_path(actual) else {
+            return false;
+        };
+        if let Some(raw_prefix) = pat.strip_suffix('*') {
+            let Some(mut norm_prefix) = normalize_policy_path(raw_prefix) else {
+                return false;
+            };
+            let pat_had_slash = raw_prefix.ends_with('/') || raw_prefix.ends_with('\\');
+            if pat_had_slash && !norm_prefix.ends_with('/') {
+                norm_prefix.push('/');
+            }
+            if !norm_actual.starts_with(&norm_prefix) {
                 return false;
             }
-        } else if norm_actual != norm_pat {
-            return false;
+        } else {
+            let Some(norm_pat) = normalize_policy_path(pat) else {
+                return false;
+            };
+            if norm_actual != norm_pat {
+                return false;
+            }
         }
     }
     true

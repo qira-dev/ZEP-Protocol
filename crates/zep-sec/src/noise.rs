@@ -192,6 +192,7 @@ impl CipherState {
     }
 
     /// Encrypts with an explicit 96-bit nonce (`[epoch_le(4B) || seq_le(8B)]`) and associated data.
+    /// Rejects `REKEY_MAX_NONCE` so transport frames can never collide with Noise `REKEY(k)`.
     fn encrypt_explicit_nonce(
         &self,
         nonce_bytes: &[u8; 12],
@@ -200,6 +201,9 @@ impl CipherState {
     ) -> Result<Vec<u8>, SecError> {
         if !self.has_key {
             return Err(SecError::AeadFailed);
+        }
+        if nonce_bytes == &REKEY_MAX_NONCE {
+            return Err(SecError::InvalidFrameMeta("reserved rekey nonce forbidden"));
         }
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key));
         let nonce = Nonce::from_slice(nonce_bytes);
@@ -215,6 +219,7 @@ impl CipherState {
     }
 
     /// Decrypts with an explicit 96-bit nonce (`[epoch_le(4B) || seq_le(8B)]`) and associated data.
+    /// Rejects `REKEY_MAX_NONCE` so transport frames can never collide with Noise `REKEY(k)`.
     fn decrypt_explicit_nonce(
         &self,
         nonce_bytes: &[u8; 12],
@@ -223,6 +228,9 @@ impl CipherState {
     ) -> Result<Vec<u8>, SecError> {
         if !self.has_key {
             return Err(SecError::AeadFailed);
+        }
+        if nonce_bytes == &REKEY_MAX_NONCE {
+            return Err(SecError::InvalidFrameMeta("reserved rekey nonce forbidden"));
         }
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key));
         let nonce = Nonce::from_slice(nonce_bytes);
@@ -278,9 +286,32 @@ impl SymmetricState {
         (out1, out2)
     }
 
+    fn hkdf3(chaining_key: &[u8; 32], ikm: &[u8]) -> [Zeroizing<[u8; 32]>; 3] {
+        let temp_key = Zeroizing::new(*blake3::keyed_hash(chaining_key, ikm).as_bytes());
+        let out1 = Zeroizing::new(*blake3::keyed_hash(&temp_key, &[0x01]).as_bytes());
+        let mut buf2 = Zeroizing::new([0u8; 33]);
+        buf2[..32].copy_from_slice(&*out1);
+        buf2[32] = 0x02;
+        let out2 = Zeroizing::new(*blake3::keyed_hash(&temp_key, &*buf2).as_bytes());
+        let mut buf3 = Zeroizing::new([0u8; 33]);
+        buf3[..32].copy_from_slice(&*out2);
+        buf3[32] = 0x03;
+        let out3 = Zeroizing::new(*blake3::keyed_hash(&temp_key, &*buf3).as_bytes());
+        [out1, out2, out3]
+    }
+
     fn mix_key(&mut self, ikm: impl AsRef<[u8]>) {
         let (ck, temp_k) = Self::hkdf2(&self.ck, ikm.as_ref());
         self.ck = *ck;
+        self.cipher.initialize_key(*temp_k);
+    }
+
+    /// Noise §9.2 `MixKeyAndHash(ikm)`: derives `(ck, temp_h, temp_k)` via 3-output HKDF,
+    /// mixes `temp_h` (never raw `ikm`) into the transcript hash, and initializes the cipher key.
+    fn mix_key_and_hash(&mut self, ikm: impl AsRef<[u8]>) {
+        let [ck, temp_h, temp_k] = Self::hkdf3(&self.ck, ikm.as_ref());
+        self.ck = *ck;
+        self.mix_hash(&*temp_h);
         self.cipher.initialize_key(*temp_k);
     }
 
@@ -358,21 +389,24 @@ impl NoiseHandshake {
     }
 
     /// Starts a post-quantum hybrid `Noise_IK` initiator handshake combining classical X25519
-    /// with a 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768) mixed into both the
-    /// Noise chaining key and transcript hash (`HybridX25519MlKem768ChaChaPolyBlake3`).
+    /// with a caller-supplied 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768) mixed
+    /// via Noise §9.2 `MixKeyAndHash` (`HybridX25519MlKem768ChaChaPolyBlake3`).
+    /// Rejects all-zero `pq_shared_secret` with `SecError::InvalidDhKey`.
     pub fn new_hybrid_ik_initiator(
         local_static: StaticKeypair,
         remote_static_pub: [u8; 32],
         pq_shared_secret: &[u8; 32],
         prologue: &[u8],
-    ) -> Self {
+    ) -> Result<Self, SecError> {
+        if pq_shared_secret.iter().all(|&b| b == 0) {
+            return Err(SecError::InvalidDhKey);
+        }
         let mut sym = SymmetricState::initialize(b"Noise_IKpsk0_25519+MLKEM768_ChaChaPoly_BLAKE3");
         sym.mix_hash(prologue);
         sym.mix_hash(&[zep_wire::CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3 as u8]);
-        sym.mix_key(pq_shared_secret);
-        sym.mix_hash(pq_shared_secret);
+        sym.mix_key_and_hash(pq_shared_secret);
         sym.mix_hash(&remote_static_pub); // Pre-message: <- s
-        Self {
+        Ok(Self {
             pattern: NoisePattern::IK,
             role: NoiseRole::Initiator,
             step: 0,
@@ -381,23 +415,26 @@ impl NoiseHandshake {
             local_ephemeral: None,
             remote_static: Some(remote_static_pub),
             remote_ephemeral: None,
-        }
+        })
     }
 
     /// Starts a post-quantum hybrid `Noise_IK` responder handshake combining classical X25519
-    /// with a 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768).
+    /// with a caller-supplied 32-byte post-quantum KEM shared secret (e.g., ML-KEM-768) mixed
+    /// via Noise §9.2 `MixKeyAndHash`. Rejects all-zero `pq_shared_secret`.
     pub fn new_hybrid_ik_responder(
         local_static: StaticKeypair,
         pq_shared_secret: &[u8; 32],
         prologue: &[u8],
-    ) -> Self {
+    ) -> Result<Self, SecError> {
+        if pq_shared_secret.iter().all(|&b| b == 0) {
+            return Err(SecError::InvalidDhKey);
+        }
         let mut sym = SymmetricState::initialize(b"Noise_IKpsk0_25519+MLKEM768_ChaChaPoly_BLAKE3");
         sym.mix_hash(prologue);
         sym.mix_hash(&[zep_wire::CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3 as u8]);
-        sym.mix_key(pq_shared_secret);
-        sym.mix_hash(pq_shared_secret);
+        sym.mix_key_and_hash(pq_shared_secret);
         sym.mix_hash(&local_static.public_bytes()); // Pre-message: <- s
-        Self {
+        Ok(Self {
             pattern: NoisePattern::IK,
             role: NoiseRole::Responder,
             step: 0,
@@ -406,7 +443,7 @@ impl NoiseHandshake {
             local_ephemeral: None,
             remote_static: None,
             remote_ephemeral: None,
-        }
+        })
     }
 
     /// Starts a `Noise_XX` initiator handshake (first-contact mutual auth).
@@ -1171,15 +1208,33 @@ mod tests {
         let client_s = StaticKeypair::generate();
         let pq_secret = [0x5Au8; 32];
 
+        // 0. All-zero PQ shared secret MUST be rejected
+        assert_eq!(
+            NoiseHandshake::new_hybrid_ik_initiator(
+                client_s.clone(),
+                server_s.public_bytes(),
+                &[0u8; 32],
+                b"ZEP/7.0",
+            )
+            .err(),
+            Some(SecError::InvalidDhKey)
+        );
+        assert_eq!(
+            NoiseHandshake::new_hybrid_ik_responder(server_s.clone(), &[0u8; 32], b"ZEP/7.0").err(),
+            Some(SecError::InvalidDhKey)
+        );
+
         // 1. Matching PQ shared secret -> full handshake & E2EE frame round-trip succeeds
         let mut init = NoiseHandshake::new_hybrid_ik_initiator(
             client_s.clone(),
             server_s.public_bytes(),
             &pq_secret,
-            b"ZEP/5.0",
-        );
+            b"ZEP/7.0",
+        )
+        .unwrap();
         let mut resp =
-            NoiseHandshake::new_hybrid_ik_responder(server_s.clone(), &pq_secret, b"ZEP/5.0");
+            NoiseHandshake::new_hybrid_ik_responder(server_s.clone(), &pq_secret, b"ZEP/7.0")
+                .unwrap();
         let m1 = init.write_message(b"pq-hello").unwrap();
         assert_eq!(resp.read_message(&m1).unwrap(), b"pq-hello");
         let m2 = resp.write_message(b"pq-ack").unwrap();
@@ -1193,15 +1248,42 @@ mod tests {
             .unwrap();
         assert_eq!(s_sess.decrypt_frame(&h, &ct).unwrap(), b"post-quantum-ok");
 
+        // Reserved REKEY_MAX_NONCE (epoch=0, seq=u64::MAX) MUST be rejected
+        assert_eq!(
+            c_sess
+                .seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, u64::MAX, 0, b"boom")
+                .err(),
+            Some(SecError::InvalidFrameMeta(
+                "non-monotonic tx (epoch, seq) nonce reuse prevented"
+            ))
+        );
+        // Fresh session attempting epoch=0, seq=u64::MAX directly MUST also be rejected
+        let mut init_r =
+            NoiseHandshake::new_ik_initiator(client_s.clone(), server_s.public_bytes(), b"ZEP/7.0");
+        let mut resp_r = NoiseHandshake::new_ik_responder(server_s.clone(), b"ZEP/7.0");
+        let rm1 = init_r.write_message(b"").unwrap();
+        resp_r.read_message(&rm1).unwrap();
+        let rm2 = resp_r.write_message(b"").unwrap();
+        init_r.read_message(&rm2).unwrap();
+        let mut c_fresh = init_r.into_transport().unwrap();
+        assert_eq!(
+            c_fresh
+                .seal_frame(Opcode::Exec, 0, Lane::ToolCall, 1, u64::MAX, 0, b"boom")
+                .err(),
+            Some(SecError::InvalidFrameMeta("reserved rekey nonce forbidden"))
+        );
+
         // 2. Different PQ shared secret -> responder MUST reject msg1 with AeadFailed
         let wrong_pq = [0xA5u8; 32];
         let mut init_bad = NoiseHandshake::new_hybrid_ik_initiator(
             client_s,
             server_s.public_bytes(),
             &pq_secret,
-            b"ZEP/5.0",
-        );
-        let mut resp_bad = NoiseHandshake::new_hybrid_ik_responder(server_s, &wrong_pq, b"ZEP/5.0");
+            b"ZEP/7.0",
+        )
+        .unwrap();
+        let mut resp_bad =
+            NoiseHandshake::new_hybrid_ik_responder(server_s, &wrong_pq, b"ZEP/7.0").unwrap();
         let m1_bad = init_bad.write_message(b"pq-hello").unwrap();
         assert_eq!(resp_bad.read_message(&m1_bad), Err(SecError::AeadFailed));
     }

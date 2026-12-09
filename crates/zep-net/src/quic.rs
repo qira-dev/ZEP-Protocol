@@ -38,6 +38,13 @@ impl NoiseIkStrikeRegister {
         }
     }
 
+    /// Read-only replay check without mutating or evicting existing entries.
+    /// Call before AEAD verification so unauthenticated garbage cannot evict valid keys.
+    pub fn contains(&self, ephemeral_pub: &[u8; 32]) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.contains(ephemeral_pub)
+    }
+
     /// Returns `true` if the 32-byte initiator ephemeral key is fresh (and records it),
     /// or `false` if it was already seen (replay!).
     pub fn check_and_record(&self, ephemeral_pub: [u8; 32]) -> bool {

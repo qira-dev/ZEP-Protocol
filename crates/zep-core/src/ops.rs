@@ -24,14 +24,17 @@ pub enum BreakerState {
 struct CapBreaker {
     failures: u32,
     opened_at: Option<Instant>,
-    half_open_in_flight: bool,
+    half_open_started_at: Option<Instant>,
 }
+
+const DEFAULT_HALF_OPEN_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Per-capability circuit breaker quarantining failing/crash-looping workers.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     failure_threshold: u32,
     cooldown: Duration,
+    probe_timeout: Duration,
     caps: HashMap<u32, CapBreaker>,
 }
 
@@ -40,6 +43,7 @@ impl CircuitBreaker {
         Self {
             failure_threshold: failure_threshold.max(1),
             cooldown,
+            probe_timeout: DEFAULT_HALF_OPEN_PROBE_TIMEOUT.max(cooldown),
             caps: HashMap::new(),
         }
     }
@@ -56,6 +60,8 @@ impl CircuitBreaker {
     }
 
     /// Checks whether a call to `cap_id` is permitted right now.
+    /// In `HalfOpen` state, allows one probe at a time and automatically recovers if a prior
+    /// probe exceeds `probe_timeout` without reporting success/failure.
     pub fn allow(&mut self, cap_id: u32) -> Result<(), ErrorCode> {
         let Some(b) = self.caps.get_mut(&cap_id) else {
             return Ok(());
@@ -64,19 +70,28 @@ impl CircuitBreaker {
             if at.elapsed() < self.cooldown {
                 return Err(ErrorCode::ExecFailed);
             }
-            if b.half_open_in_flight {
-                return Err(ErrorCode::ExecFailed);
+            if let Some(started) = b.half_open_started_at {
+                if started.elapsed() < self.probe_timeout {
+                    return Err(ErrorCode::ExecFailed);
+                }
             }
-            b.half_open_in_flight = true;
+            b.half_open_started_at = Some(Instant::now());
         }
         Ok(())
+    }
+
+    /// Releases an in-flight `HalfOpen` probe when execution was aborted before running the worker.
+    pub fn release_probe(&mut self, cap_id: u32) {
+        if let Some(b) = self.caps.get_mut(&cap_id) {
+            b.half_open_started_at = None;
+        }
     }
 
     pub fn record_success(&mut self, cap_id: u32) {
         if let Some(b) = self.caps.get_mut(&cap_id) {
             b.failures = 0;
             b.opened_at = None;
-            b.half_open_in_flight = false;
+            b.half_open_started_at = None;
         }
     }
 
@@ -84,10 +99,10 @@ impl CircuitBreaker {
         let b = self.caps.entry(cap_id).or_insert(CapBreaker {
             failures: 0,
             opened_at: None,
-            half_open_in_flight: false,
+            half_open_started_at: None,
         });
         b.failures = b.failures.saturating_add(1);
-        b.half_open_in_flight = false;
+        b.half_open_started_at = None;
         if b.failures >= self.failure_threshold || b.opened_at.is_some() {
             b.opened_at = Some(Instant::now());
         }
@@ -123,6 +138,8 @@ struct TenantUsage {
     calls_in_window: u32,
 }
 
+const MAX_TRACKED_TENANTS: usize = 4096;
+
 /// Enforces per-`subject_pubkey` resource quotas to prevent noisy-neighbor DoS.
 #[derive(Debug)]
 pub struct TenantQuotaTracker {
@@ -138,7 +155,27 @@ impl TenantQuotaTracker {
         }
     }
 
+    fn sweep_idle(&mut self) {
+        self.tenants.retain(|_, u| {
+            u.conns > 0 || u.jobs > 0 || u.window_start.elapsed() < Duration::from_secs(60)
+        });
+    }
+
     fn entry_mut(&mut self, subject: [u8; 32]) -> &mut TenantUsage {
+        if !self.tenants.contains_key(&subject) && self.tenants.len() >= MAX_TRACKED_TENANTS {
+            self.sweep_idle();
+            if self.tenants.len() >= MAX_TRACKED_TENANTS {
+                // Evict the oldest idle tenant (conns == 0 && jobs == 0) to keep memory bounded.
+                if let Some((&oldest_key, _)) = self
+                    .tenants
+                    .iter()
+                    .filter(|(_, u)| u.conns == 0 && u.jobs == 0)
+                    .min_by_key(|(_, u)| u.window_start)
+                {
+                    self.tenants.remove(&oldest_key);
+                }
+            }
+        }
         self.tenants.entry(subject).or_insert_with(|| TenantUsage {
             conns: 0,
             jobs: 0,
@@ -158,8 +195,15 @@ impl TenantQuotaTracker {
     }
 
     pub fn release_conn(&mut self, subject: [u8; 32]) {
+        let mut remove = false;
         if let Some(u) = self.tenants.get_mut(&subject) {
             u.conns = u.conns.saturating_sub(1);
+            if u.conns == 0 && u.jobs == 0 && u.window_start.elapsed() >= Duration::from_secs(60) {
+                remove = true;
+            }
+        }
+        if remove {
+            self.tenants.remove(&subject);
         }
     }
 
@@ -174,8 +218,15 @@ impl TenantQuotaTracker {
     }
 
     pub fn release_job(&mut self, subject: [u8; 32]) {
+        let mut remove = false;
         if let Some(u) = self.tenants.get_mut(&subject) {
             u.jobs = u.jobs.saturating_sub(1);
+            if u.conns == 0 && u.jobs == 0 && u.window_start.elapsed() >= Duration::from_secs(60) {
+                remove = true;
+            }
+        }
+        if remove {
+            self.tenants.remove(&subject);
         }
     }
 
@@ -228,11 +279,35 @@ impl Default for AuditLogger {
 
 impl AuditLogger {
     pub fn new(max_in_memory: usize) -> Self {
+        Self::with_last_hash(max_in_memory, [0u8; 32])
+    }
+
+    /// Creates an `AuditLogger` continuing an existing persisted hash chain from `last_hash`.
+    pub fn with_last_hash(max_in_memory: usize, last_hash: [u8; 32]) -> Self {
         Self {
-            last_hash: [0u8; 32],
+            last_hash,
             entries: Vec::new(),
             max_in_memory: max_in_memory.max(1),
         }
+    }
+
+    pub fn last_hash(&self) -> [u8; 32] {
+        self.last_hash
+    }
+
+    /// Decodes a 64-char hex string into a 32-byte hash (used to resume persisted audit chains).
+    pub fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
+        if s.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        let b = s.as_bytes();
+        for i in 0..32 {
+            let hi = (b[2 * i] as char).to_digit(16)? as u8;
+            let lo = (b[2 * i + 1] as char).to_digit(16)? as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -248,10 +323,17 @@ impl AuditLogger {
         latency_us: u64,
     ) -> AuditRecord {
         let prev_hash = hex_encode_32(&self.last_hash);
-        let canonical = format!(
-            "{ts_unix_ms}|{trace_id}|{session_id}|{subject_pubkey_hex}|{cap_id}|{args_blake3_hex}|{decision}|{latency_us}|{prev_hash}"
+        let next = hash_audit_fields(
+            ts_unix_ms,
+            trace_id,
+            session_id,
+            subject_pubkey_hex,
+            cap_id,
+            args_blake3_hex,
+            decision,
+            latency_us,
+            &prev_hash,
         );
-        let next = *blake3::hash(canonical.as_bytes()).as_bytes();
         self.last_hash = next;
         let rec = AuditRecord {
             ts_unix_ms,
@@ -300,19 +382,17 @@ impl AuditLogger {
             if r.prev_hash != expected_prev {
                 return false;
             }
-            let canonical = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            let actual = hex_encode_32(&hash_audit_fields(
                 r.ts_unix_ms,
-                r.trace_id,
+                &r.trace_id,
                 r.session_id,
-                r.subject_pubkey_hex,
+                &r.subject_pubkey_hex,
                 r.cap_id,
-                r.args_blake3_hex,
-                r.decision,
+                &r.args_blake3_hex,
+                &r.decision,
                 r.latency_us,
-                r.prev_hash
-            );
-            let actual = hex_encode_32(blake3::hash(canonical.as_bytes()).as_bytes());
+                &r.prev_hash,
+            ));
             if actual != r.entry_hash {
                 return false;
             }
@@ -320,6 +400,36 @@ impl AuditLogger {
         }
         true
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_audit_fields(
+    ts_unix_ms: u64,
+    trace_id: &str,
+    session_id: u64,
+    subject_pubkey_hex: &str,
+    cap_id: u32,
+    args_blake3_hex: &str,
+    decision: &str,
+    latency_us: u64,
+    prev_hash: &str,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ZEP-AUDIT-V2");
+    h.update(&ts_unix_ms.to_le_bytes());
+    let push_str = |h: &mut blake3::Hasher, s: &str| {
+        h.update(&(s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    push_str(&mut h, trace_id);
+    h.update(&session_id.to_le_bytes());
+    push_str(&mut h, subject_pubkey_hex);
+    h.update(&cap_id.to_le_bytes());
+    push_str(&mut h, args_blake3_hex);
+    push_str(&mut h, decision);
+    h.update(&latency_us.to_le_bytes());
+    push_str(&mut h, prev_hash);
+    *h.finalize().as_bytes()
 }
 
 fn hex_encode_32(bytes: &[u8; 32]) -> String {
@@ -341,7 +451,10 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {}
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }

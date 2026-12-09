@@ -1,9 +1,10 @@
-"""Pure-Python ZEP v6.0 wire header (CRC32C) and ZEP-Canon binary codecs."""
+"""Pure-Python ZEP v7.0.1 wire header (CRC32C) and ZEP-Canon binary codecs."""
 
 from __future__ import annotations
 
 import json
 import struct
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -710,8 +711,22 @@ def _validate_http_url(url: str) -> str:
     return url
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirects are disabled for ZEP discovery/token endpoints (got {code} -> {newurl})",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 def _read_bounded_json(req_or_url, timeout: float) -> dict:
-    with urllib.request.urlopen(req_or_url, timeout=timeout) as resp:
+    with _NO_REDIRECT_OPENER.open(req_or_url, timeout=timeout) as resp:
         raw = resp.read(MAX_HTTP_DISCOVERY_BYTES + 1)
         if len(raw) > MAX_HTTP_DISCOVERY_BYTES:
             raise ValueError("HTTP response exceeded 1 MiB safety limit")

@@ -777,7 +777,7 @@ pub fn validate_tlv_extensions(
 ) -> Result<(), ErrorCode> {
     for e in exts {
         if (e.tag & tlv_tags::CRITICAL_MASK) != 0 && !supported_critical_tags.contains(&e.tag) {
-            return Err(ErrorCode::DecodeError);
+            return Err(ErrorCode::UnsupportedVersion);
         }
     }
     Ok(())
@@ -860,7 +860,7 @@ impl HelloCapabilitiesPayload {
 
     /// Computes the negotiated intersection of capabilities & codecs between two peers.
     pub fn negotiate(&self, peer: &Self) -> Result<(u8, u64), ErrorCode> {
-        if self.wire_version != peer.wire_version {
+        if self.wire_version != peer.wire_version || self.cipher_suite != peer.cipher_suite {
             return Err(ErrorCode::UnsupportedVersion);
         }
         let common_codecs = self.codec_mask & peer.codec_mask;
@@ -917,8 +917,18 @@ mod hello_tlv_tests {
         }];
         assert_eq!(
             validate_tlv_extensions(&crit_ext, &[]),
-            Err(ErrorCode::DecodeError)
+            Err(ErrorCode::UnsupportedVersion)
         );
         assert!(validate_tlv_extensions(&crit_ext, &[tlv_tags::CRITICAL_MASK | 0x0001]).is_ok());
+
+        // Mismatched cipher suite MUST fail negotiation with UnsupportedVersion
+        let pq_server = HelloCapabilitiesPayload {
+            cipher_suite: CipherSuite::HybridX25519MlKem768ChaChaPolyBlake3,
+            ..server
+        };
+        assert_eq!(
+            client.negotiate(&pq_server),
+            Err(ErrorCode::UnsupportedVersion)
+        );
     }
 }

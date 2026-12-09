@@ -95,6 +95,9 @@ impl StreamTable {
         let cur = self.state(stream_id);
         match cur {
             StreamState::Idle => {
+                if stream_id <= self.highest_stream_id {
+                    return Err(ErrorCode::InvalidState);
+                }
                 if let Some(cutoff) = self.draining_cutoff {
                     if stream_id > cutoff {
                         return Err(ErrorCode::InvalidState);
@@ -103,7 +106,7 @@ impl StreamTable {
                 if self.streams.len() >= self.max_concurrent {
                     return Err(ErrorCode::FlowControlViolation);
                 }
-                self.highest_stream_id = self.highest_stream_id.max(stream_id);
+                self.highest_stream_id = stream_id;
                 let next = if end_stream {
                     StreamState::HalfClosedRemote
                 } else {

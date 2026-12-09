@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Unified Remote ZEP v6.0 Client (`ZepClient`) & Hardened HTTP/HTTPS Discovery Helpers.
+//! Unified Remote ZEP v7.0.1 Client (`ZepClient`) & Hardened HTTP/HTTPS Discovery Helpers.
 //!
 //! - [`fetch_well_known`] and [`exchange_token_http`] speak strict HTTP/1.1 over TCP or
 //!   **TLS 1.3** (`https://`, validated via Mozilla WebPKI roots or an explicit pinned DER cert),
@@ -481,7 +481,7 @@ pub fn parse_zep_uri(uri: &str) -> Result<ParsedZepUri, NetError> {
     }
 }
 
-/// High-level authenticated ZEP v6.0 client speaking `Noise_IK` E2EE + `ZPOP` PoP + `ZEP-Canon`
+/// High-level authenticated ZEP v7.0.1 client speaking `Noise_IK` E2EE + `ZPOP` PoP + `ZEP-Canon`
 /// uniformly over `zep+quic://`, `zep+wss://`, or Linux `zep+shm://`.
 pub struct ZepClient {
     transport: Box<dyn ZepTransport>,
@@ -577,13 +577,24 @@ impl ZepClient {
     ) -> Result<Self, NetError> {
         let cli_noise_kp = StaticKeypair::generate();
         let mut hs = NoiseHandshake::new_ik_initiator(cli_noise_kp, server_noise_pub, b"ZEP/1");
+        let client_caps = zep_wire::HelloCapabilitiesPayload {
+            wire_version: zep_wire::ZEP_VERSION,
+            codec_mask: 0x03, // Canon + rkyv
+            cipher_suite: zep_wire::CipherSuite::NoiseIkX25519ChaChaPolyBlake3,
+            capabilities: zep_wire::hello_caps::TLV_EXTENSIONS
+                | zep_wire::hello_caps::ZSTD_COMPRESSION
+                | zep_wire::hello_caps::CAP_INDEX_PAGINATION
+                | zep_wire::hello_caps::STREAM_FSM
+                | zep_wire::hello_caps::GRACEFUL_DRAIN,
+            extensions: Vec::new(),
+        };
         let hello_msg = hs
-            .write_message(b"ZEP/4-CLIENT")
+            .write_message(&client_caps.encode_canon())
             .map_err(|e| NetError::Wire(e.to_wire_code()))?;
         transport
             .send_frame(
                 Opcode::Hello,
-                flags::END_STREAM | flags::E2EE,
+                flags::END_STREAM | flags::E2EE | flags::CODEC_CANON,
                 Lane::Control,
                 0,
                 &hello_msg,
@@ -597,8 +608,18 @@ impl ZepClient {
         if hello_resp.header.opcode != Opcode::Hello {
             return Err(NetError::Wire(ErrorCode::InvalidState));
         }
-        hs.read_message(&hello_resp.payload)
+        let server_hello_pt = hs
+            .read_message(&hello_resp.payload)
             .map_err(|e| NetError::Wire(e.to_wire_code()))?;
+        if !server_hello_pt.is_empty() && server_hello_pt != b"ZEP/4-IK-OK" {
+            let server_caps = zep_wire::HelloCapabilitiesPayload::decode_canon(&server_hello_pt)
+                .map_err(NetError::Wire)?;
+            zep_wire::validate_tlv_extensions(&server_caps.extensions, &[])
+                .map_err(NetError::Wire)?;
+            client_caps
+                .negotiate(&server_caps)
+                .map_err(NetError::Wire)?;
+        }
         let mut noise = hs
             .into_transport()
             .map_err(|e| NetError::Wire(e.to_wire_code()))?;
@@ -628,7 +649,9 @@ impl ZepClient {
         transport.send_raw_frame(&ah, &act).await?;
 
         let auth_resp = transport.recv_frame().await?;
-        let auth_pt = decrypt_or_plain(&mut noise, &auth_resp)?;
+        let auth_pt = noise
+            .decrypt_frame(&auth_resp.header, &auth_resp.payload)
+            .map_err(|e| NetError::Wire(e.to_wire_code()))?;
         if auth_resp.header.opcode == Opcode::Error {
             return Err(parse_error_frame(&auth_pt));
         }
@@ -676,7 +699,10 @@ impl ZepClient {
 
     async fn recv_e2ee(&mut self) -> Result<(ZepFrame, Vec<u8>), NetError> {
         let frame = self.transport.recv_frame().await?;
-        let mut pt = decrypt_or_plain(&mut self.noise, &frame)?;
+        let mut pt = self
+            .noise
+            .decrypt_frame(&frame.header, &frame.payload)
+            .map_err(|e| NetError::Wire(e.to_wire_code()))?;
         if (frame.header.flags & flags::COMPRESSED_ZSTD) != 0 {
             pt = zep_wire::zstd_decompress(&pt).map_err(NetError::Wire)?;
         }
@@ -1012,16 +1038,6 @@ impl ZepClient {
     }
 }
 
-fn decrypt_or_plain(noise: &mut NoiseSession, frame: &ZepFrame) -> Result<Vec<u8>, NetError> {
-    if (frame.header.flags & flags::E2EE) != 0 {
-        noise
-            .decrypt_frame(&frame.header, &frame.payload)
-            .map_err(|e| NetError::Wire(e.to_wire_code()))
-    } else {
-        Ok(frame.payload.clone())
-    }
-}
-
 fn parse_error_frame(payload: &[u8]) -> NetError {
     if let Ok(err) = ErrorPayload::decode(payload) {
         NetError::Wire(err.code)
@@ -1088,7 +1104,7 @@ mod tests {
 
         let root_auth = AuthorityKeypair::generate();
         let mut manifest = ZepDiscoveryManifest {
-            zep_version: "6.0.0".into(),
+            zep_version: "7.0.1".into(),
             wire_version: 1,
             codecs: vec!["zep-canon".into()],
             server_id: "https-test-zepd".into(),

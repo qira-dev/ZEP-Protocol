@@ -2,7 +2,7 @@
 
 //! Production Multi-Transport ZEP Daemon (`zepd`).
 //!
-//! Serves native ZEP v6.0 simultaneously across:
+//! Serves native ZEP v7.0.1 simultaneously across:
 //! - `zep+quic://` (TLS 1.3 + optional 0-RTT with mandatory Noise_IK anti-replay strike register)
 //! - `zep+wss://` (TLS 1.3 Binary WebSocket — Cloudflare Tunnel / HTTP reverse-proxy ready)
 //! - `zep+shm://` (Linux sealed `memfd` rings over `0600` Unix domain socket with `SO_PEERCRED`)
@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
@@ -189,20 +189,100 @@ impl TokenFailLimiter {
     }
 
     fn record_failure(&mut self, ip: IpAddr) {
+        let now = Instant::now();
         if self.attempts.len() > 1024 && !self.attempts.contains_key(&ip) {
-            self.attempts.clear();
+            self.attempts.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.saturating_duration_since(front) >= TOKEN_FAIL_WINDOW {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+            if self.attempts.len() > 1024 {
+                if let Some((&oldest_ip, _)) = self
+                    .attempts
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                {
+                    self.attempts.remove(&oldest_ip);
+                }
+            }
         }
-        self.attempts
-            .entry(ip)
-            .or_default()
-            .push_back(Instant::now());
+        self.attempts.entry(ip).or_default().push_back(now);
     }
 }
 
 struct WalState {
     wal: JobWal,
-    /// job_id -> owning session subject pubkey hex (prevents cross-client RESUME snooping)
-    owners: HashMap<u64, String>,
+}
+
+/// Private runtime directory for ephemeral owner grant files (`0700` dir, `0600` file).
+pub fn owner_grant_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("zep");
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return PathBuf::from(local).join("zep");
+        }
+    }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_owned());
+    std::env::temp_dir().join(format!("zep-{user}"))
+}
+
+/// Atomically writes the ephemeral `ZEP_OWNER_GRANT` to a mode-`0600` runtime file so it is
+/// never exposed via process arguments or terminal logs.
+pub fn write_owner_grant_file(server_id: &str, grant: &str) -> std::io::Result<PathBuf> {
+    write_owner_grant_file_in(&owner_grant_dir(), server_id, grant)
+}
+
+pub fn write_owner_grant_file_in(
+    dir: &Path,
+    server_id: &str,
+    grant: &str,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let safe_id: String = server_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(format!("owner_grant_{safe_id}"));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(grant.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(path)
 }
 
 struct DaemonState {
@@ -275,7 +355,6 @@ impl RunningDaemon {
         let wal = if let Some(ref dir) = cfg.wal_dir {
             Some(Mutex::new(WalState {
                 wal: JobWal::open(dir)?,
-                owners: HashMap::new(),
             }))
         } else {
             None
@@ -404,6 +483,11 @@ impl RunningDaemon {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| *blake3::hash(s.as_bytes()).as_bytes());
+        let initial_audit_hash = cfg
+            .audit_log_path
+            .as_deref()
+            .and_then(load_last_audit_hash)
+            .unwrap_or([0u8; 32]);
         let state = Arc::new(DaemonState {
             worker,
             noise_kp: noise_kp.clone(),
@@ -420,7 +504,7 @@ impl RunningDaemon {
             token_fails: Mutex::new(TokenFailLimiter::new()),
             wal,
             policy,
-            audit: Mutex::new(AuditLogger::default()),
+            audit: Mutex::new(AuditLogger::with_last_hash(4096, initial_audit_hash)),
             audit_log_path: cfg.audit_log_path,
             circuit_breaker: Mutex::new(CircuitBreaker::new(8, Duration::from_secs(5))),
             quotas: Mutex::new(TenantQuotaTracker::new(quota_limits)),
@@ -701,15 +785,23 @@ async fn handle_http_request(
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let body = match Limited::new(req.into_body(), HTTP_MAX_BODY_BYTES)
-        .collect()
-        .await
+    let body = match tokio::time::timeout(
+        HTTP_READ_TIMEOUT,
+        Limited::new(req.into_body(), HTTP_MAX_BODY_BYTES).collect(),
+    )
+    .await
     {
-        Ok(collected) => collected.to_bytes().to_vec(),
-        Err(_) => {
+        Ok(Ok(collected)) => collected.to_bytes().to_vec(),
+        Ok(Err(_)) => {
             return json_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 r#"{"error":"payload_too_large"}"#,
+            )
+        }
+        Err(_) => {
+            return json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                r#"{"error":"request_body_timeout"}"#,
             )
         }
     };
@@ -862,8 +954,10 @@ const STREAM_CHUNK_MIN: usize = 64 * 1024;
 const STREAM_CHUNK_MAX: usize = 256 * 1024;
 
 /// Sends a `RESULT` payload, splitting canonically-encoded bodies larger than 256 KiB into
-/// adaptive 64–256 KiB `DATA` frames with `END_STREAM` on the final chunk. Non-canon results
-/// and small payloads remain a single `RESULT` frame.
+/// adaptive 64–256 KiB `DATA` frames with `END_STREAM` on the final chunk. When `enable_zstd`
+/// is true, each frame/chunk is compressed independently so receivers can decompress per-frame
+/// without corrupting streamed `DATA` chunks.
+#[allow(clippy::too_many_arguments)]
 async fn send_result_maybe_streamed<T: ZepTransport>(
     transport: &mut T,
     sess: &mut zep_sec::NoiseSession,
@@ -872,32 +966,57 @@ async fn send_result_maybe_streamed<T: ZepTransport>(
     opcode: Opcode,
     frame_flags: u8,
     bytes: &[u8],
+    enable_zstd: bool,
 ) {
+    let base_flags = frame_flags & !flags::COMPRESSED_ZSTD;
     let streamable = opcode == Opcode::Result
-        && (frame_flags & flags::CODEC_CANON) != 0
+        && (base_flags & flags::CODEC_CANON) != 0
         && bytes.len() > STREAM_CHUNK_MAX;
     if !streamable {
-        let _ = send_e2ee(
-            transport,
-            sess,
-            opcode,
-            frame_flags | flags::END_STREAM,
-            lane,
-            stream_id,
-            bytes,
-        )
-        .await;
+        let mut fl = base_flags | flags::END_STREAM;
+        let payload_cow: std::borrow::Cow<'_, [u8]> = if enable_zstd && bytes.len() >= 512 {
+            match zep_wire::zstd_compress(bytes, 3) {
+                Ok(c) if c.len() < bytes.len() => {
+                    fl |= flags::COMPRESSED_ZSTD;
+                    std::borrow::Cow::Owned(c)
+                }
+                _ => std::borrow::Cow::Borrowed(bytes),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(bytes)
+        };
+        let _ = send_e2ee(transport, sess, opcode, fl, lane, stream_id, &payload_cow).await;
         return;
     }
 
     let chunk_size = (bytes.len() / 8).clamp(STREAM_CHUNK_MIN, STREAM_CHUNK_MAX);
     let total = bytes.len().div_ceil(chunk_size);
     for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
-        let mut fl = frame_flags & !flags::END_STREAM;
+        let mut fl = base_flags & !flags::END_STREAM;
         if idx + 1 == total {
             fl |= flags::END_STREAM;
         }
-        let _ = send_e2ee(transport, sess, Opcode::Data, fl, lane, stream_id, chunk).await;
+        let chunk_cow: std::borrow::Cow<'_, [u8]> = if enable_zstd && chunk.len() >= 512 {
+            match zep_wire::zstd_compress(chunk, 3) {
+                Ok(c) if c.len() < chunk.len() => {
+                    fl |= flags::COMPRESSED_ZSTD;
+                    std::borrow::Cow::Owned(c)
+                }
+                _ => std::borrow::Cow::Borrowed(chunk),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(chunk)
+        };
+        let _ = send_e2ee(
+            transport,
+            sess,
+            Opcode::Data,
+            fl,
+            lane,
+            stream_id,
+            &chunk_cow,
+        )
+        .await;
     }
 }
 
@@ -1024,6 +1143,14 @@ impl PendingApproval {
     }
 }
 
+fn load_last_audit_hash(path: &Path) -> Option<[u8; 32]> {
+    let content = fs::read_to_string(path).ok()?;
+    let last_line = content.lines().rev().find(|l| !l.trim().is_empty())?;
+    let v: serde_json::Value = serde_json::from_str(last_line).ok()?;
+    let hex = v.get("entry_hash")?.as_str()?;
+    AuditLogger::parse_hex_32(hex)
+}
+
 fn emit_audit(
     state: &DaemonState,
     session_id: u64,
@@ -1040,12 +1167,12 @@ fn emit_audit(
     let subj_hex = hex_encode(subject_pubkey);
     let arg_hex = hex_encode(&schema_hash(arg));
     let trace_id = format!("zep-{session_id:016x}-{ts_ms:012x}");
-    let rec = {
-        let mut guard = state.audit.lock().unwrap_or_else(|e| e.into_inner());
-        guard.record(
-            ts_ms, &trace_id, session_id, &subj_hex, cap_id, &arg_hex, decision, latency_us,
-        )
-    };
+    // Keep the audit mutex held across record + file append so concurrent tasks can never
+    // interleave JSONL lines out of hash-chain order.
+    let mut guard = state.audit.lock().unwrap_or_else(|e| e.into_inner());
+    let rec = guard.record(
+        ts_ms, &trace_id, session_id, &subj_hex, cap_id, &arg_hex, decision, latency_us,
+    );
     if let Some(ref path) = state.audit_log_path {
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
             use std::io::Write as _;
@@ -1083,18 +1210,6 @@ fn authorize_cap_and_constraints(
         quotas
             .record_call(vc.subject_pubkey)
             .map_err(|c| (c, "tenant call quota exceeded".to_owned()))?;
-    }
-    {
-        let mut cb = state
-            .circuit_breaker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cb.allow(cap_id).map_err(|c| {
-            (
-                c,
-                format!("capability {cap_id} quarantined by circuit breaker"),
-            )
-        })?;
     }
     if let Some(ref policy) = state.policy {
         let subj_hex = hex_encode(&vc.subject_pubkey);
@@ -1199,7 +1314,13 @@ async fn run_worker_blocking(
         .map_err(|e| format!("worker task panicked: {e}"))?
 }
 
-fn record_wal_completed(state: &DaemonState, owner: &str, idem: u128, cap_id: u32, body: &[u8]) {
+fn record_wal_completed(
+    state: &DaemonState,
+    owner_pubkey: [u8; 32],
+    idem: u128,
+    cap_id: u32,
+    body: &[u8],
+) {
     if idem == 0 {
         return;
     }
@@ -1207,9 +1328,11 @@ fn record_wal_completed(state: &DaemonState, owner: &str, idem: u128, cap_id: u3
         return;
     };
     let mut guard = wal_mtx.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok((job_id, dup)) = guard.wal.create_or_dedup(idem, cap_id) {
+    if let Ok((job_id, dup)) = guard
+        .wal
+        .create_or_dedup_owned(idem, cap_id, Some(owner_pubkey))
+    {
         if !dup {
-            guard.owners.insert(job_id, owner.to_owned());
             let _ = guard.wal.append_output(job_id, body);
             let _ = guard.wal.mark_completed(job_id, 0);
         }
@@ -1219,10 +1342,24 @@ fn record_wal_completed(state: &DaemonState, owner: &str, idem: u128, cap_id: u3
 async fn execute_worker_req_async(
     state: Arc<DaemonState>,
     session_owner: String,
-    wal_owner: &str,
+    wal_owner_pubkey: [u8; 32],
     req: &ExecRequest,
     use_canon: bool,
 ) -> (Opcode, Vec<u8>, u8) {
+    {
+        let mut cb = state
+            .circuit_breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Err(code) = cb.allow(req.cap_id) {
+            let err = ErrorPayload {
+                code,
+                message: format!("capability {} quarantined by circuit breaker", req.cap_id),
+            }
+            .encode();
+            return (Opcode::Error, err, flags::END_STREAM);
+        }
+    }
     match run_worker_blocking(
         Arc::clone(&state),
         session_owner,
@@ -1239,27 +1376,25 @@ async fn execute_worker_req_async(
                     .unwrap_or_else(|e| e.into_inner());
                 cb.record_success(req.cap_id);
             }
-            record_wal_completed(&state, wal_owner, req.idempotency_key, req.cap_id, &body);
+            record_wal_completed(
+                &state,
+                wal_owner_pubkey,
+                req.idempotency_key,
+                req.cap_id,
+                &body,
+            );
             let res = ResultPayload { status: 0, body };
-            let mut bytes = if use_canon {
+            let bytes = if use_canon {
                 res.encode_canon()
             } else {
                 res.encode()
             };
-            let mut fl = flags::END_STREAM
+            let fl = flags::END_STREAM
                 | if use_canon {
                     flags::CODEC_CANON
                 } else {
                     flags::NONE
                 };
-            if state.enable_zstd && bytes.len() >= 512 {
-                if let Ok(compressed) = zep_wire::zstd_compress(&bytes, 3) {
-                    if compressed.len() < bytes.len() {
-                        bytes = compressed;
-                        fl |= flags::COMPRESSED_ZSTD;
-                    }
-                }
-            }
             (Opcode::Result, bytes, fl)
         }
         Err(msg) => {
@@ -1345,14 +1480,43 @@ async fn advance_dag_execution(
             }));
         }
 
-        let out = run_worker_blocking(
+        {
+            let mut cb = state
+                .circuit_breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cb.allow(step.cap_id).map_err(|c| {
+                (
+                    c,
+                    format!("capability {} quarantined by circuit breaker", step.cap_id),
+                )
+            })?;
+        }
+        let out = match run_worker_blocking(
             Arc::clone(state),
             owner.to_owned(),
             step.cap_id,
             resolved_arg,
         )
         .await
-        .map_err(|msg| (ErrorCode::ExecFailed, format!("step {idx} failed: {msg}")))?;
+        {
+            Ok(out) => {
+                state
+                    .circuit_breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_success(step.cap_id);
+                out
+            }
+            Err(msg) => {
+                state
+                    .circuit_breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_failure(step.cap_id);
+                return Err((ErrorCode::ExecFailed, format!("step {idx} failed: {msg}")));
+            }
+        };
 
         let out_len_u32 = u32::try_from(out.len()).map_err(|_| {
             (
@@ -1390,7 +1554,6 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
     let mut rate_limiter: Option<RateLimiter> = None;
     let session_id = random_u64();
     let mut session_owner = format!("anon_{session_id}");
-    let mut wal_owner = session_owner.clone();
     let mut quota_subject: Option<[u8; 32]> = None;
     let mut pending_approval: Option<PendingApproval> = None;
     let mut consumed_approvals: HashSet<u64> = HashSet::new();
@@ -1489,7 +1652,9 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 }
                 let mut eph = [0u8; 32];
                 eph.copy_from_slice(&payload[..32]);
-                if !state.strike_register.check_and_record(eph) {
+                // Read-only replay check BEFORE authenticating Msg 1 so unauthenticated flood
+                // packets cannot evict legitimate keys from the strike register.
+                if state.strike_register.contains(&eph) {
                     let err = ErrorPayload {
                         code: ErrorCode::ReplayDetected,
                         message: "replayed Noise_IK ephemeral handshake".into(),
@@ -1502,10 +1667,78 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 }
 
                 let mut hs = NoiseHandshake::new_ik_responder(state.noise_kp.clone(), b"ZEP/1");
-                if hs.read_message(&payload).is_err() {
+                let Ok(client_hello_pt) = hs.read_message(&payload) else {
+                    break;
+                };
+                // Record ephemeral key ONLY after Noise_IK Msg 1 AEAD verification succeeds.
+                if !state.strike_register.check_and_record(eph) {
+                    let err = ErrorPayload {
+                        code: ErrorCode::ReplayDetected,
+                        message: "replayed Noise_IK ephemeral handshake".into(),
+                    }
+                    .encode();
+                    let _ = transport
+                        .send_frame(Opcode::Error, flags::END_STREAM, Lane::Control, 0, &err)
+                        .await;
                     break;
                 }
-                let Ok(resp) = hs.write_message(b"ZEP/4-IK-OK") else {
+
+                let mut server_cap_bits = zep_wire::hello_caps::TLV_EXTENSIONS
+                    | zep_wire::hello_caps::CAP_INDEX_PAGINATION
+                    | zep_wire::hello_caps::STREAM_FSM
+                    | zep_wire::hello_caps::GRACEFUL_DRAIN;
+                if state.enable_zstd {
+                    server_cap_bits |= zep_wire::hello_caps::ZSTD_COMPRESSION;
+                }
+                let server_caps = zep_wire::HelloCapabilitiesPayload {
+                    wire_version: zep_wire::ZEP_VERSION,
+                    codec_mask: 0x03, // Canon + rkyv
+                    cipher_suite: zep_wire::CipherSuite::NoiseIkX25519ChaChaPolyBlake3,
+                    capabilities: server_cap_bits,
+                    extensions: Vec::new(),
+                };
+                let resp_hello_pt: Vec<u8> = if use_canon {
+                    let client_caps =
+                        match zep_wire::HelloCapabilitiesPayload::decode_canon(&client_hello_pt) {
+                            Ok(c) => c,
+                            Err(code) => {
+                                let err = ErrorPayload {
+                                    code,
+                                    message: "malformed HELLO capabilities payload".into(),
+                                }
+                                .encode();
+                                let _ = transport
+                                    .send_frame(
+                                        Opcode::Error,
+                                        flags::END_STREAM,
+                                        Lane::Control,
+                                        0,
+                                        &err,
+                                    )
+                                    .await;
+                                break;
+                            }
+                        };
+                    if let Err(code) =
+                        zep_wire::validate_tlv_extensions(&client_caps.extensions, &[])
+                            .and_then(|()| server_caps.negotiate(&client_caps).map(|_| ()))
+                    {
+                        let err = ErrorPayload {
+                            code,
+                            message: "HELLO capability negotiation failed".into(),
+                        }
+                        .encode();
+                        let _ = transport
+                            .send_frame(Opcode::Error, flags::END_STREAM, Lane::Control, 0, &err)
+                            .await;
+                        break;
+                    }
+                    server_caps.encode_canon()
+                } else {
+                    b"ZEP/4-IK-OK".to_vec()
+                };
+
+                let Ok(resp) = hs.write_message(&resp_hello_pt) else {
                     break;
                 };
                 let Ok(sess) = hs.into_transport() else {
@@ -1556,7 +1789,6 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                             hex_encode(&vc.subject_pubkey[..8]),
                             hex_encode(&hs_hash[..8])
                         );
-                        wal_owner = format!("subj_{}", hex_encode(&vc.subject_pubkey));
                         verified_cap = Some(vc);
                         let _ = send_e2ee(
                             &mut transport,
@@ -1714,16 +1946,16 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 };
                 let chunk_res = {
                     let guard = wal_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard
-                        .owners
-                        .get(&res_req.job_id)
-                        .is_some_and(|o| o != &wal_owner)
-                    {
-                        Err(ErrorCode::ScopeDenied)
-                    } else {
-                        guard
-                            .wal
-                            .read_from_offset(res_req.job_id, res_req.byte_offset, 256 * 1024)
+                    match guard.wal.get_meta(res_req.job_id) {
+                        None => Err(ErrorCode::JobNotFound),
+                        Some(meta) if meta.owner_pubkey != Some(vc.subject_pubkey) => {
+                            Err(ErrorCode::ScopeDenied)
+                        }
+                        Some(_) => guard.wal.read_from_offset(
+                            res_req.job_id,
+                            res_req.byte_offset,
+                            256 * 1024,
+                        ),
                     }
                 };
                 match chunk_res {
@@ -1754,6 +1986,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                             op,
                             flags::END_STREAM | codec_flag,
                             &out,
+                            state.enable_zstd,
                         )
                         .await;
                     }
@@ -1997,7 +2230,19 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
 
                 let exec_started = Instant::now();
                 if hdr.stream_id != 0 {
-                    let _ = streams.on_recv(hdr.stream_id, (hdr.flags & flags::END_STREAM) != 0);
+                    if let Err(code) =
+                        streams.on_recv(hdr.stream_id, (hdr.flags & flags::END_STREAM) != 0)
+                    {
+                        send_e2ee_error(
+                            &mut transport,
+                            sess,
+                            hdr.stream_id,
+                            code,
+                            "stream state violation",
+                        )
+                        .await;
+                        continue;
+                    }
                 }
                 let policy_requires_approval =
                     match authorize_cap_and_constraints(&state, vc, rl, req.cap_id, &req.arg) {
@@ -2122,7 +2367,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 let (op, out_bytes, out_flags) = execute_worker_req_async(
                     Arc::clone(&state),
                     session_owner.clone(),
-                    &wal_owner,
+                    vc.subject_pubkey,
                     &req,
                     use_canon,
                 )
@@ -2156,6 +2401,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                     op,
                     out_flags,
                     &out_bytes,
+                    state.enable_zstd,
                 )
                 .await;
             }
@@ -2245,7 +2491,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                 let (op, out_bytes, out_flags) = execute_worker_req_async(
                                     Arc::clone(&state),
                                     session_owner.clone(),
-                                    &wal_owner,
+                                    vc.subject_pubkey,
                                     &exec_req,
                                     orig_canon,
                                 )
@@ -2266,6 +2512,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                     op,
                                     out_flags,
                                     &out_bytes,
+                                    state.enable_zstd,
                                 )
                                 .await;
                             }
@@ -2313,6 +2560,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                                             Opcode::Result,
                                             flags::END_STREAM | flags::BATCH_DAG | cflag,
                                             &bytes,
+                                            state.enable_zstd,
                                         )
                                         .await;
                                     }
@@ -2444,7 +2692,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                 .await
                 {
                     Ok(Ok(res)) => {
-                        record_wal_completed(&state, &session_owner, dag_idem, 0, &res.body);
+                        record_wal_completed(&state, vc.subject_pubkey, dag_idem, 0, &res.body);
                         let bytes = if use_canon {
                             res.encode_canon()
                         } else {
@@ -2458,6 +2706,7 @@ async fn serve_zep_transport<T: ZepTransport>(mut transport: T, state: Arc<Daemo
                             Opcode::Result,
                             flags::END_STREAM | flags::BATCH_DAG | codec_flag,
                             &bytes,
+                            state.enable_zstd,
                         )
                         .await;
                     }

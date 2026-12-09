@@ -2,6 +2,30 @@
 
 All notable changes to **ZEP (Zero-copy Execution Protocol)** are documented in this file.
 
+## [7.0.1] — 2026-12-09
+
+### Full Adversarial Audit Hardening (`F-01`..`F-34`)
+- **Cryptography & Wire Security:**
+  - Rejected reserved Noise `REKEY_MAX_NONCE` (`epoch = 0, seq = u64::MAX`) in `CipherState` explicit-nonce encrypt/decrypt (`zep-sec`, `F-01`).
+  - Removed plaintext downgrade helper `decrypt_or_plain` from `ZepClient`; all post-`HELLO` frames unconditionally require `NoiseSession::decrypt_frame` (`zep-net`, `F-02`).
+  - Upgraded hybrid `Noise_IK` (`new_hybrid_ik_initiator`/`responder`) to reject all-zero `pq_shared_secret` (`InvalidDhKey`) and follow Noise §9.2 `MixKeyAndHash` 3-output BLAKE3 HKDF (`zep-sec`, `F-32`).
+  - Wired `HelloCapabilitiesPayload` capability + `CipherSuite` negotiation live into `ZepClient` and `zepd` `HELLO` handshakes (`F-24`, `F-29`), and aligned unknown critical TLV rejection (`0x8000`) to `ErrorCode::UnsupportedVersion` (`F-28`).
+  - Capped Zstd decoder window (`window_log_max(24)`, 16 MiB) to prevent large-window memory DoS (`F-11`), and moved Zstd compression per-chunk inside `send_result_maybe_streamed` so large streamed `DATA` results decompress cleanly (`F-09`).
+- **Daemon, WAL, Policy & Operations Hardening:**
+  - Persisted 32-byte `owner_pubkey` inside `JobWal` `ZWL2` headers with fail-closed `RESUME` owner enforcement across restarts, and fixed `EXEC_DAG` WAL owner attribution (`F-03`).
+  - Hardened `PolicyEngine` with lexical path normalization (collapsing `//` and `/./`, stripping `\\?\`, case-folding on macOS/Windows, fail-closed `Deny` on `..` and NUL) (`F-04`).
+  - Fixed `CircuitBreaker` `HalfOpen` probe latching by adding probe timeout recovery, moving `cb.allow()` immediately before worker execution, and wiring `record_success`/`record_failure` into `EXEC_DAG` (`F-07`).
+  - Resumed `AuditLogger` BLAKE3 hash chain from the last persisted `entry_hash` on restart, serialized record+append under one lock (`F-08`), switched canonical hashing to length-prefixed `ZEP-AUDIT-V2`, and escaped `< 0x20` control bytes as `\u00XX` (`F-13`).
+  - Gated `NoiseIkStrikeRegister` insertion on AEAD-authenticated Msg 1 via read-only `contains()` pre-check to block unauthenticated FIFO flood eviction (`F-12`).
+  - Added idle-tenant eviction & bounded cap to `TenantQuotaTracker` (`F-14`), enforced monotonic peer stream IDs and `streams.on_recv` errors in `StreamTable` / `zepd` (`F-19`), wrapped HTTP control-plane body collection in `HTTP_READ_TIMEOUT`, and fixed `TokenFailLimiter` to prune expired entries instead of clearing all IPs (`F-34`).
+  - Hardened `KeyRing` with fd-level `O_NOFOLLOW` + `fstat` mode checks and `Zeroizing` key/KDF buffers (`F-17`), and marked `PosixShmSegment::as_slice` `unsafe` (`F-15`).
+- **CLI, Bridge, LLM, FFI & Polyglot SDKs:**
+  - Hardened `zep service` against Linux `systemd` (`\r`/`\n`/`%`) and Windows `install-service.cmd` batch metacharacter injection (`F-05`, `F-06`), added symlink overwrite guard and `u32::try_from` audit trace check (`F-22`), and persisted ephemeral `ZEP_OWNER_GRANT` to a mode-`0600` runtime file in `zep daemon` (`F-25`).
+  - Fixed Windows overwrite in `PcNativeWorker::write_atomic_no_symlink` (`F-16`) and routed `exec_sys("rules")` & `walk_grep` through `read_file_nofollow` (`F-20`).
+  - Added `$STEP[i]` support to `zep-core::DagRunner` and `zep-llm`, wired `exec_dag_with_approval` for remote DAGs (`F-10`), and wrapped `is_untrusted` tool outputs with `<zep_untrusted_tool_output>` taint boundaries (`F-31`).
+  - Guarded `zep-ffi` raw slices against `len > isize::MAX` and volatile-wiped secret key buffers (`F-21`).
+  - Disabled HTTP redirects in Python SDK discovery/token calls (`F-18`), switched Python `@zep_tool` from SHA-256 to BLAKE3 (`schema_blake3`, `F-26`), added `permissions: { contents: read }` to `.github/workflows/ci.yml` (`F-23`), and synchronized `spec/SPEC.md` (`F-27`, `F-29`, `F-30`, `F-32`, `F-33`).
+
 ## [6.0.0] — 2026-12-08
 
 ### Phase 2–4 Hardening, Enterprise Operations, 3-OS Sandboxing & Post-Quantum Readiness

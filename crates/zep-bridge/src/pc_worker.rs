@@ -779,12 +779,14 @@ impl PcNativeWorker {
                         continue;
                     }
                 }
-                if let Ok(txt) = fs::read_to_string(&p) {
-                    for (idx, line) in txt.lines().enumerate() {
-                        if re.is_match(line) {
-                            out.push(format!("{}:{}:{}", p.display(), idx + 1, line));
-                            if out.len() >= 100 {
-                                break;
+                if let Ok(bytes) = read_file_nofollow(&p, MAX_TEXT_READ_BYTES) {
+                    if let Ok(txt) = String::from_utf8(bytes) {
+                        for (idx, line) in txt.lines().enumerate() {
+                            if re.is_match(line) {
+                                out.push(format!("{}:{}:{}", p.display(), idx + 1, line));
+                                if out.len() >= 100 {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -826,7 +828,8 @@ impl PcNativeWorker {
                         &rules_path.to_string_lossy(),
                         &dir.to_string_lossy(),
                     )?;
-                    fs::read(safe).map_err(|e| format!("read RULES.md failed: {e}"))
+                    read_file_nofollow(&safe, MAX_TEXT_READ_BYTES)
+                        .map_err(|e| format!("read RULES.md failed: {e}"))
                 } else {
                     Ok(b"(no RULES.md in directory)".to_vec())
                 }
@@ -885,6 +888,19 @@ impl PcNativeWorker {
             return Err(format!("WRITE_FAIL: {e}"));
         }
         drop(f);
+        // On Windows `fs::rename` fails with AlreadyExists when replacing an existing file.
+        #[cfg(windows)]
+        if final_path.exists() {
+            if let Ok(meta) = fs::symlink_metadata(&final_path) {
+                if meta.file_type().is_symlink() {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(
+                        "SYMLINK_WRITE_BLOCKED: refusing to write through symlink".to_owned()
+                    );
+                }
+            }
+            let _ = fs::remove_file(&final_path);
+        }
         if let Err(e) = fs::rename(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("WRITE_FAIL: {e}"));

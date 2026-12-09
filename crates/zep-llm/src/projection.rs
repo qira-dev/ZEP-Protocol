@@ -361,7 +361,14 @@ fn split_typed_parts(result: &TypedResultPayload) -> (String, Vec<(MediaType, &[
     for part in &result.parts {
         match part.media_type {
             MediaType::Utf8Text | MediaType::Json | MediaType::MarkdownSkill => {
-                text_segments.push(String::from_utf8_lossy(&part.data).into_owned());
+                let text = String::from_utf8_lossy(&part.data).into_owned();
+                if part.is_untrusted {
+                    text_segments.push(format!(
+                        "<zep_untrusted_tool_output>\n{text}\n</zep_untrusted_tool_output>"
+                    ));
+                } else {
+                    text_segments.push(text);
+                }
             }
             mt => {
                 binary_parts.push((mt, &part.data));

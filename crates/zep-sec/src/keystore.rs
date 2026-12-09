@@ -109,11 +109,11 @@ impl KeyRing {
             .previous
             .as_ref()
             .map(|k| Zeroizing::new(hex(&k.to_secret_bytes())));
-        let body = format!(
+        let body = Zeroizing::new(format!(
             "{KEYRING_MAGIC}\nactive={}\nprevious={}\n",
             *active_hex,
             prev_hex.as_ref().map(|s| s.as_str()).unwrap_or("-")
-        );
+        ));
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -131,27 +131,10 @@ impl KeyRing {
         Ok(())
     }
 
-    /// Loads and validates a keyring file. Rejects group/world-readable files on Unix.
+    /// Loads and validates a keyring file. Rejects symlinks and group/world-readable files on Unix
+    /// using fd-level `O_NOFOLLOW` + `fstat` (eliminating symlink/mode TOCTOU).
     pub fn load(path: &Path) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = fs::symlink_metadata(path)?;
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "keyring path must not be a symlink",
-                ));
-            }
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "keyring file must be mode 0600",
-                ));
-            }
-        }
-
-        let raw = fs::read_to_string(path)?;
+        let raw = read_keyring_file_secure(path)?;
         let mut lines = raw.lines();
         if lines.next() != Some(KEYRING_MAGIC) {
             return Err(io::Error::new(
@@ -266,25 +249,7 @@ impl KeyRing {
 
     /// Loads and decrypts a `ZEP-KEYRING-ENC-V1` file using `passphrase`.
     pub fn load_encrypted(path: &Path, passphrase: &str) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = fs::symlink_metadata(path)?;
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "keyring path must not be a symlink",
-                ));
-            }
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "keyring file must be mode 0600",
-                ));
-            }
-        }
-
-        let raw = fs::read_to_string(path)?;
+        let raw = read_keyring_file_secure(path)?;
         let mut lines = raw.lines();
         if lines.next() != Some(KEYRING_ENC_MAGIC) {
             return Err(io::Error::new(
@@ -436,18 +401,76 @@ impl TrustBundle {
     }
 }
 
+fn read_keyring_file_secure(path: &Path) -> io::Result<Zeroizing<String>> {
+    use std::io::Read;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW is 0x20000 on Linux x86_64/arm64, 0x0100 on macOS/BSD.
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.raw_os_error() == Some(40) || e.raw_os_error() == Some(62) {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keyring path must not be a symlink",
+            )
+        } else {
+            e
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keyring path must be a regular file",
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keyring file must be mode 0600",
+            ));
+        }
+    }
+    let mut raw = Zeroizing::new(String::new());
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
 fn derive_keyring_key(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
-    let mut material = Vec::with_capacity(passphrase.len() + salt.len());
+    let mut material = Zeroizing::new(Vec::with_capacity(passphrase.len() + salt.len()));
     material.extend_from_slice(salt);
     material.extend_from_slice(passphrase.as_bytes());
-    let mut state = blake3::derive_key("ZEP-KEYRING-KDF-V1", &material);
+    let mut state = Zeroizing::new(blake3::derive_key("ZEP-KEYRING-KDF-V1", &material));
     for round in 0..KEYRING_KDF_ROUNDS {
         let mut hasher = blake3::Hasher::new_keyed(&state);
         hasher.update(salt);
         hasher.update(&round.to_le_bytes());
-        state = *hasher.finalize().as_bytes();
+        *state = *hasher.finalize().as_bytes();
     }
-    state
+    *state
 }
 
 fn decode_hex_vec(s: &str) -> io::Result<Vec<u8>> {

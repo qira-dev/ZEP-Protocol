@@ -210,9 +210,13 @@ impl PosixShmSegment {
         out
     }
 
-    /// Borrows the mapped segment as a byte slice. Only sound when protocol synchronization
-    /// guarantees the producer has stopped mutating the segment prior to publication.
-    pub fn as_slice(&self) -> &[u8] {
+    /// Borrows the mapped segment as a byte slice.
+    ///
+    /// # Safety
+    /// Only sound when protocol synchronization guarantees the producer has stopped mutating
+    /// the segment prior to publication and for the entire lifetime of the returned slice.
+    /// Prefer [`Self::read_copy`] when reading from a peer-created segment.
+    pub unsafe fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -253,7 +257,7 @@ mod tests {
 
         let mut reader = PosixShmSegment::attach_readonly(&name, 4096).unwrap();
         assert_eq!(&reader.read_copy()[0..11], b"ZEP-POSIX4!");
-        assert_eq!(&reader.as_slice()[0..11], b"ZEP-POSIX4!");
+        assert_eq!(unsafe { &reader.as_slice()[0..11] }, b"ZEP-POSIX4!");
         assert!(reader.as_mut_slice().is_err());
 
         // Oversize attach must be rejected via fstat before mmap (anti-SIGBUS).

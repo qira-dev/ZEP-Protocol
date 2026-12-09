@@ -73,22 +73,72 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
+fn validate_no_control_chars(label: &str, val: &str) -> Result<(), String> {
+    if val.is_empty() {
+        return Err(format!("service option '{label}' must not be empty"));
+    }
+    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "service option '{label}' contains forbidden control character"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_windows_batch_safe(label: &str, val: &str) -> Result<(), String> {
+    validate_no_control_chars(label, val)?;
+    if val.bytes().any(|b| {
+        matches!(
+            b,
+            b'"' | b'&' | b'|' | b'^' | b'%' | b'<' | b'>' | b'!' | b';'
+        )
+    }) {
+        return Err(format!(
+            "service option '{label}' contains forbidden Windows batch metacharacter"
+        ));
+    }
+    Ok(())
+}
+
+fn systemd_escape_percent(input: &str) -> String {
+    input.replace('%', "%%")
+}
+
 fn systemd_quote(arg: &str) -> String {
-    if arg
+    let escaped_pct = systemd_escape_percent(arg);
+    if escaped_pct
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
-        && !arg.is_empty()
+        && !escaped_pct.is_empty()
     {
-        arg.to_owned()
+        escaped_pct
     } else {
-        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = escaped_pct.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     }
 }
 
 /// Render a hardened native service definition for Linux (`systemd`), macOS (`launchd`),
-/// or Windows (SCM `sc.exe`).
-pub fn render_service_spec(os: TargetOs, opts: &ServiceOptions<'_>) -> ServiceSpec {
+/// or Windows (SCM `sc.exe`). Rejects control-character / metacharacter injection.
+pub fn render_service_spec(os: TargetOs, opts: &ServiceOptions<'_>) -> Result<ServiceSpec, String> {
+    let fields: [(&str, &str); 3] = [("exe", opts.exe), ("root", opts.root), ("id", opts.id)];
+    for (label, val) in fields {
+        if os == TargetOs::Windows {
+            validate_windows_batch_safe(label, val)?;
+        } else {
+            validate_no_control_chars(label, val)?;
+        }
+    }
+    for (label, opt) in [("policy", opts.policy), ("audit_log", opts.audit_log)] {
+        if let Some(val) = opt {
+            if os == TargetOs::Windows {
+                validate_windows_batch_safe(label, val)?;
+            } else {
+                validate_no_control_chars(label, val)?;
+            }
+        }
+    }
+
     match os {
         TargetOs::Linux => {
             let home = env::var_os("HOME")
@@ -113,6 +163,7 @@ pub fn render_service_spec(os: TargetOs, opts: &ServiceOptions<'_>) -> ServiceSp
                 exec_parts.push(systemd_quote(a));
                 rw_paths.push(systemd_quote(a));
             }
+            let safe_id = systemd_escape_percent(opts.id);
             let content = format!(
                 "[Unit]\n\
                  Description=ZEP daemon ({id})\n\
@@ -134,17 +185,17 @@ pub fn render_service_spec(os: TargetOs, opts: &ServiceOptions<'_>) -> ServiceSp
                  \n\
                  [Install]\n\
                  WantedBy=default.target\n",
-                id = opts.id,
+                id = safe_id,
                 exec = exec_parts.join(" "),
                 rw = rw_paths.join(" "),
             );
-            ServiceSpec {
+            Ok(ServiceSpec {
                 os,
                 path,
                 content,
                 hint: "systemctl --user daemon-reload && systemctl --user enable --now zepd"
                     .to_owned(),
-            }
+            })
         }
         TargetOs::MacOs => {
             let home = env::var_os("HOME")
@@ -183,13 +234,13 @@ pub fn render_service_spec(os: TargetOs, opts: &ServiceOptions<'_>) -> ServiceSp
                    <key>ProcessType</key><string>Background</string>\n\
                  </dict></plist>\n"
             );
-            ServiceSpec {
+            Ok(ServiceSpec {
                 os,
                 path,
                 content,
                 hint: "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.zep.zepd.plist"
                     .to_owned(),
-            }
+            })
         }
         TargetOs::Windows => {
             let base = env::var_os("LOCALAPPDATA")
@@ -214,12 +265,12 @@ pub fn render_service_spec(os: TargetOs, opts: &ServiceOptions<'_>) -> ServiceSp
                  sc.exe start ZEPDaemon\r\n",
                 id = opts.id,
             );
-            ServiceSpec {
+            Ok(ServiceSpec {
                 os,
                 path,
                 content,
                 hint: "Run install-service.cmd from an elevated Command Prompt".to_owned(),
-            }
+            })
         }
     }
 }
@@ -239,7 +290,8 @@ mod tests {
                 policy: Some("/etc/zep/policy.txt"),
                 audit_log: Some("/var/log/zep/audit.jsonl"),
             },
-        );
+        )
+        .unwrap();
         assert_eq!(spec.os, TargetOs::Linux);
         assert!(spec.content.contains("NoNewPrivileges=yes"));
         assert!(spec.content.contains("ProtectSystem=strict"));
@@ -263,7 +315,8 @@ mod tests {
                 policy: None,
                 audit_log: Some("/Users/alice/zep.jsonl"),
             },
-        );
+        )
+        .unwrap();
         assert_eq!(spec.os, TargetOs::MacOs);
         assert!(spec
             .content
@@ -285,10 +338,52 @@ mod tests {
                 policy: Some(r"C:\ProgramData\ZEP\policy.txt"),
                 audit_log: None,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(spec.os, TargetOs::Windows);
         assert!(spec.content.contains("sc.exe create ZEPDaemon"));
         assert!(spec.content.contains("sc.exe failure ZEPDaemon"));
         assert!(spec.content.contains("--policy"));
+    }
+
+    #[test]
+    fn rejects_systemd_and_windows_batch_injection() {
+        assert!(render_service_spec(
+            TargetOs::Linux,
+            &ServiceOptions {
+                exe: "/usr/bin/zep",
+                root: "/tmp/root",
+                id: "evil\nExecStartPre=/bin/sh -c id",
+                policy: None,
+                audit_log: None,
+            },
+        )
+        .is_err());
+
+        let pct = render_service_spec(
+            TargetOs::Linux,
+            &ServiceOptions {
+                exe: "/usr/bin/zep",
+                root: "/tmp/100%safe",
+                id: "node%n",
+                policy: None,
+                audit_log: None,
+            },
+        )
+        .unwrap();
+        assert!(pct.content.contains("Description=ZEP daemon (node%%n)"));
+        assert!(pct.content.contains("100%%safe"));
+
+        assert!(render_service_spec(
+            TargetOs::Windows,
+            &ServiceOptions {
+                exe: r"C:\ZEP\zep.exe",
+                root: r"C:\Work",
+                id: "win\" & calc.exe & \"",
+                policy: None,
+                audit_log: None,
+            },
+        )
+        .is_err());
     }
 }
